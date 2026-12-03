@@ -13,10 +13,10 @@
 #else
 	#include <unistd.h>
 #endif
-#include <time.h>
 #include "CoverageBitmap.h"
 
 #include <cstring>
+#include <charconv>
 #include <algorithm>
 #include "ChainWalkContext.h"
 
@@ -45,7 +45,7 @@ void Usage()
 	printf("       rtgen hash_algorithm \\\n");
 	printf("             plain_charset plain_len_min plain_len_max \\\n");
 	printf("             rainbow_table_index \\\n");
-	printf("             -bench\n");
+	printf("             -bench [repetitions]\n");
 	printf("\n");
 
 	CHashRoutine hr;
@@ -59,7 +59,7 @@ void Usage()
 	printf("rainbow_chain_count:  count of the rainbow chain to generate\n");
 	printf("file_title_suffix:    the string appended to the file title\n");
 	printf("                      add your comment of the generated rainbow table here\n");
-	printf("-bench:               do some benchmark\n");
+	printf("-bench [repetitions]: time hashes and chain steps (default 25 per phase for Argon2id)\n");
 
 	printf("\n");
 	printf("example: rtgen lm alpha 1 7 0 100 16 test\n");
@@ -68,58 +68,53 @@ void Usage()
 	printf("         rtgen lm alpha 1 7 0 -bench\n");
 }
 
-void Bench(string sHashRoutineName, string sCharsetName, int nPlainLenMin, int nPlainLenMax, int nRainbowTableIndex)
+bool Bench(string sHashRoutineName, string sCharsetName, int nPlainLenMin, int nPlainLenMax, int nRainbowTableIndex, int nLoop)
 {
 	// Setup CChainWalkContext
 	if (!CChainWalkContext::SetHashRoutine(sHashRoutineName))
 	{
 		printf("hash routine %s not supported\n", sHashRoutineName.c_str());
-		return;
+		return false;
 	}
 	if (!CChainWalkContext::SetPlainCharset(sCharsetName, nPlainLenMin, nPlainLenMax))
-		return;
+		return false;
 	if (!CChainWalkContext::SetRainbowTableIndex(nRainbowTableIndex))
 	{
 		printf("invalid rainbow table index %d\n", nRainbowTableIndex);
-		return;
+		return false;
 	}
+
+	using Clock = std::chrono::steady_clock;
 
 	// Bench hash
 	{
-	CChainWalkContext cwc;
-	cwc.GenerateRandomIndex();
-	cwc.IndexToPlain();
+		CChainWalkContext cwc;
+		cwc.GenerateRandomIndex();
+		cwc.IndexToPlain();
 
-	clock_t t1 = clock();
-	int nLoop = 2500000;
-	int i;
-	for (i = 0; i < nLoop; i++)
-		cwc.PlainToHash();
-	clock_t t2 = clock();
-	float fTime = 1.0f * (t2 - t1) / CLOCKS_PER_SEC;
-
-	printf("%s hash speed: %d / s\n", sHashRoutineName.c_str(), int(nLoop / fTime));
+		const auto start = Clock::now();
+		for (int i = 0; i < nLoop; i++)
+			cwc.PlainToHash();
+		const std::chrono::duration<double> elapsed = Clock::now() - start;
+		printf("%s hash speed: %.0f / s\n", sHashRoutineName.c_str(), nLoop / elapsed.count());
 	}
 
 	// Bench step
 	{
-	CChainWalkContext cwc;
-	cwc.GenerateRandomIndex();
+		CChainWalkContext cwc;
+		cwc.GenerateRandomIndex();
 
-	clock_t t1 = clock();
-	int nLoop = 2500000;
-	int i;
-	for (i = 0; i < nLoop; i++)
-	{
-		cwc.IndexToPlain();
-		cwc.PlainToHash();
-		cwc.HashToIndex(i);
+		const auto start = Clock::now();
+		for (int i = 0; i < nLoop; i++)
+		{
+			cwc.IndexToPlain();
+			cwc.PlainToHash();
+			cwc.HashToIndex(i);
+		}
+		const std::chrono::duration<double> elapsed = Clock::now() - start;
+		printf("%s step speed: %.0f / s\n", sHashRoutineName.c_str(), nLoop / elapsed.count());
 	}
-	clock_t t2 = clock();
-	float fTime = 1.0f * (t2 - t1) / CLOCKS_PER_SEC;
-
-	printf("%s step speed: %d / s\n", sHashRoutineName.c_str(), int(nLoop / fTime));
-	}
+	return true;
 }
 
 static uint64_t deterministicStart(
@@ -147,13 +142,25 @@ static uint64_t deterministicStart(
 
 int main(int argc, char* argv[])
 {
-	if (argc == 7)
+	if (argc >= 7 && strcmp(argv[6], "-bench") == 0)
 	{
-		if (strcmp(argv[6], "-bench") == 0)
+		int repetitions = strcmp(argv[1], "argon2idm4t2p1") == 0 ? 25 : 2500000;
+		if (argc > 8)
 		{
-			Bench(argv[1], argv[2], atoi(argv[3]), atoi(argv[4]), atoi(argv[5]));
-			return 0;
+			Usage();
+			return 1;
 		}
+		if (argc == 8)
+		{
+			const char* end = argv[7] + strlen(argv[7]);
+			const auto parsed = std::from_chars(argv[7], end, repetitions);
+			if (parsed.ec != std::errc{} || parsed.ptr != end || repetitions < 1)
+			{
+				fprintf(stderr, "Benchmark repetitions must be a positive integer\n");
+				return 1;
+			}
+		}
+		return Bench(argv[1], argv[2], atoi(argv[3]), atoi(argv[4]), atoi(argv[5]), repetitions) ? 0 : 1;
 	}
 
 	// Validate mandatory arguments

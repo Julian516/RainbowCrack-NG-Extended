@@ -1,0 +1,29 @@
+#ifndef MIRAGE_ARGON2ID_PROFILE_H
+#define MIRAGE_ARGON2ID_PROFILE_H
+
+#include <argon2.h>
+#include <cstddef>
+#include <cstdint>
+
+namespace mirage {
+
+constexpr std::size_t digestBytes = 32;
+
+struct Argon2idProfile {
+    std::uint32_t memoryKiB;
+    std::uint32_t passes;
+    std::uint32_t lanes;
+
+    int hash(const void* input, std::size_t length, unsigned char* digest) const {
+        static constexpr char salt[] = "MIRAGE-TEST-0001";
+        return argon2id_hash_raw(passes, memoryKiB, lanes, input, length,
+                                 salt, sizeof(salt) - 1, digest, digestBytes);
+    }
+};
+
+constexpr Argon2idProfile baseline{4096, 2, 1};
+constexpr Argon2idProfile campaign{262144, 6, 1};
+
+} // namespace mirage
+
+#endif
