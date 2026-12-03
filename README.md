@@ -31,6 +31,7 @@ The reduction function maps a digest back into the selected plaintext space; it 
 | --- | --- | --- |
 | SHA-256 | Implemented, tested | OpenSSL; 32-byte digest |
 | Argon2id | Implemented, tested | `argon2idm4t2p1`: 4 MiB, 2 iterations, p=1, 32-byte digest |
+| Argon2id timing campaigns | Implemented | `argon2bench`: repeated hash timings at 4 MiB / 2 passes and 256 MiB / 6 passes |
 | Legacy hash routines | Inherited | Including SHA-1 and MD5 |
 | Rainbow chain generation | Working | Position-dependent reductions |
 | Table sorting and lookup | Working | `rtsort`, `rcrack` |
@@ -64,6 +65,7 @@ Executables:
 | `rtsort` | Sort a generated table |
 | `rcrack` | Search hashes using sorted tables |
 | `rtdump` | Inspect table records |
+| `argon2bench` | Measure Argon2id latency on a fixed synthetic input and write CSV |
 
 If linking fails with `undefined reference to argon2id_hash_raw`, check that the executable targets link against `-largon2` after the object files. OpenSSL 3 may also report deprecation warnings for legacy routines such as MD4; those warnings are unrelated to SHA-256 or Argon2id.
 
@@ -89,7 +91,31 @@ The sample is the SHA-256 digest of `1234`. A lookup may return `<notfound>` if 
 ./rtsort 'argon2idm4t2p1_numeric#1-4_0_10x10_demoargon.rt'
 ```
 
-The available routine is `argon2idm4t2p1` (without underscores), because `_` separates fields in the legacy table filename parser. Its parameters are currently compiled into `HashAlgorithm.cpp`, including a **fixed 16-byte test salt**. Generate a matching reference digest using those exact source-defined values before testing `rcrack`; arbitrary Argon2id digests are not interchangeable when the salt or costs differ.
+The table routine is `argon2idm4t2p1` (without underscores), because `_` separates fields in the legacy table filename parser. Its parameters and **fixed 16-byte test salt** are defined in `src/Argon2idProfile.h`.
+
+#### Measuring Argon2id on a campaign node
+
+From `src/` on Debian, run:
+
+```bash
+make argon2bench
+./argon2bench all 10 > "argon2id-$(hostname)-$(date -u +%Y%m%dT%H%M%SZ).csv"
+```
+
+| Selection | Memory per hash | Passes | Lanes |
+| --- | ---: | ---: | ---: |
+| `baseline` | 4 MiB | 2 | 1 |
+| `mirage` | 256 MiB | 6 | 1 |
+
+`all 10` runs one warm-up and ten measured hashes **per profile**, sequentially. Both profiles hash the bytes of `MIRAGE-benchmark` with salt `MIRAGE-TEST-0001`. Every digest is checked against an independently computed 32-byte reference. A mismatch or allocation error stops the run with a nonzero exit code.
+
+The CSV records the profile, memory in KiB, passes, lanes, sample number and elapsed wall time in milliseconds. Each row measures one call to libargon2, including its memory allocation. Only `baseline` is registered for table generation and lookup. For a separate measurement of hashing and chain steps in the existing 4 MiB engine, `rtgen` also supports:
+
+```bash
+./rtgen argon2idm4t2p1 numeric 1 4 0 -bench
+```
+
+This runs 25 hashes followed by 25 chain steps. Add a positive repetition count after `-bench` to change the number of operations per phase. To smoke-test both executables after a build, run `make check-argon2id` from `src/`.
 
 ### Fixed-length lowercase passwords
 
