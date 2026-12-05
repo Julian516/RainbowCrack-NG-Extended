@@ -190,7 +190,7 @@ NEXT_HASH:;
 	m_nTotalChainWalkStepDueToFalseAlarm += nChainWalkStepDueToFalseAlarm;
 }
 
-void CCrackEngine::SearchRainbowTable(string sPathName, CHashSet& hs)
+bool CCrackEngine::SearchRainbowTable(string sPathName, CHashSet& hs)
 {
 	// FileName
 #ifdef _WIN32
@@ -210,22 +210,24 @@ void CCrackEngine::SearchRainbowTable(string sPathName, CHashSet& hs)
 	// Setup
 	int nRainbowChainLen, nRainbowChainCount;
 	if (!CChainWalkContext::SetupWithPathName(sPathName, nRainbowChainLen, nRainbowChainCount))
-		return;
+		return false;
 
 	// Already finished?
 	if (!hs.AnyHashLeftWithLen(CChainWalkContext::GetHashLen()))
 	{
 		printf("this table contains hashes with length %d only\n", CChainWalkContext::GetHashLen());
-		return;
+		return true;
 	}
 
 	// Open
+	bool searched = false;
 	FILE* file = fopen(sPathName.c_str(), "rb");
 	if (file != NULL)
 	{
 		// File length check
 		unsigned int nFileLen = GetFileLen(file);
-		if (nFileLen % 16 != 0 || nRainbowChainCount * 16 != nFileLen)
+		if (nRainbowChainCount <= 0 || nFileLen % 16 != 0 ||
+		    static_cast<unsigned>(nRainbowChainCount) != nFileLen / 16)
 			printf("file length mismatch\n");
 		else
 		{
@@ -247,6 +249,11 @@ void CCrackEngine::SearchRainbowTable(string sPathName, CHashSet& hs)
 					//printf("reading...\n");
 					clock_t t1 = clock();
 					unsigned int nDataRead = fread(pChain, 1, nAllocatedSize, file);
+					if (nDataRead == 0 || nDataRead % 16 != 0 || ferror(file)) {
+						fprintf(stderr, "incomplete table read\n");
+						searched = false;
+						break;
+					}
 					clock_t t2 = clock();
 					float fTime = 1.0f * (t2 - t1) / CLOCKS_PER_SEC;
 					printf("%u bytes read, disk access time: %.2f s\n", nDataRead, fTime);
@@ -295,6 +302,7 @@ void CCrackEngine::SearchRainbowTable(string sPathName, CHashSet& hs)
 					// Search table chunk
 					t1 = clock();
 					SearchTableChunk(pChain, nRainbowChainLen, nRainbowChainCountRead, hs);
+					searched = true;
 					t2 = clock();
 					fTime = 1.0f * (t2 - t1) / CLOCKS_PER_SEC;
 					printf("cryptanalysis time: %.2f s\n", fTime);
@@ -313,9 +321,10 @@ void CCrackEngine::SearchRainbowTable(string sPathName, CHashSet& hs)
 	}
 	else
 		printf("can't open file\n");
+	return searched;
 }
 
-void CCrackEngine::Run(vector<string> vPathName, CHashSet& hs)
+bool CCrackEngine::Run(vector<string> vPathName, CHashSet& hs)
 {
 	// Reset statistics
 	ResetStatistics();
@@ -335,11 +344,13 @@ void CCrackEngine::Run(vector<string> vPathName, CHashSet& hs)
 		}
 
 	// Run
+	bool success = true;
 	for (i = 0; i < vPathName.size() && hs.AnyhashLeft(); i++)
 	{
-		SearchRainbowTable(vPathName[i], hs);
+		if (!SearchRainbowTable(vPathName[i], hs)) success = false;
 		printf("\n");
 	}
+	return success;
 }
 
 float CCrackEngine::GetStatTotalDiskAccessTime()

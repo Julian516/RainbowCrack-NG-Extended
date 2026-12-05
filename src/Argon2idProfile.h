@@ -23,6 +23,7 @@ struct Argon2idProfile {
 
 constexpr Argon2idProfile baseline{4096, 2, 1};
 constexpr Argon2idProfile campaign{262144, 6, 1};
+constexpr char campaignRoutine[] = "argon2idm256t6p1";
 
 } // namespace mirage
 

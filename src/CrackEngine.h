@@ -39,10 +39,10 @@ private:
 										    int& nChainIndexTo);
 	bool CheckAlarm(RainbowChain* pChain, int nGuessedPos, unsigned char* pHash, CHashSet& hs);
 	void SearchTableChunk(RainbowChain* pChain, int nRainbowChainLen, int nRainbowChainCount, CHashSet& hs);
-	void SearchRainbowTable(string sPathName, CHashSet& hs);
+	bool SearchRainbowTable(string sPathName, CHashSet& hs);
 
 public:
-	void Run(vector<string> vPathName, CHashSet& hs);
+	bool Run(vector<string> vPathName, CHashSet& hs);
 	float GetStatTotalDiskAccessTime();
 	float GetStatTotalCryptanalysisTime();
 	int   GetStatTotalChainWalkStep();

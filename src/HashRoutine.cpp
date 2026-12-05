@@ -11,6 +11,7 @@
 #define no_md2_h
 #include "HashRoutine.h"
 #include "HashAlgorithm.h"
+#include "Argon2idProfile.h"
 
 //////////////////////////////////////////////////////////////////////
 
@@ -30,6 +31,7 @@ CHashRoutine::CHashRoutine()
 	AddHashRoutine("audible", HashAudible, 20);
 	AddHashRoutine("sha256", HashSHA256, 32);
 	AddHashRoutine("argon2idm4t2p1", HashArgon2id, 32);
+	AddHashRoutine(mirage::campaignRoutine, HashArgon2idCampaign, mirage::digestBytes);
 }
 
 CHashRoutine::~CHashRoutine()

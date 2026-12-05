@@ -30,7 +30,7 @@ The reduction function maps a digest back into the selected plaintext space; it 
 | Component | Status | Details |
 | --- | --- | --- |
 | SHA-256 | Implemented, tested | OpenSSL; 32-byte digest |
-| Argon2id | Implemented, tested | `argon2idm4t2p1`: 4 MiB, 2 iterations, p=1, 32-byte digest |
+| Argon2id | Two fixed MIRAGE profiles | `argon2idm4t2p1` (4 MiB, 2 passes) and `argon2idm256t6p1` (256 MiB, 6 passes), both p=1 with a 32-byte digest |
 | Argon2id timing campaigns | Implemented | `argon2bench`: repeated hash timings at 4 MiB / 2 passes and 256 MiB / 6 passes |
 | Legacy hash routines | Inherited | Including SHA-1 and MD5 |
 | Rainbow chain generation | Working | Position-dependent reductions |
@@ -91,7 +91,9 @@ The sample is the SHA-256 digest of `1234`. A lookup may return `<notfound>` if 
 ./rtsort 'argon2idm4t2p1_numeric#1-4_0_10x10_demoargon.rt'
 ```
 
-The table routine is `argon2idm4t2p1` (without underscores), because `_` separates fields in the legacy table filename parser. Its parameters and **fixed 16-byte test salt** are defined in `src/Argon2idProfile.h`.
+Table filenames identify the profile as `argon2idm4t2p1` or `argon2idm256t6p1`. Both use the fixed 16-byte project salt `MIRAGE-TEST-0001`. The two profiles produce distinct tables.
+
+For the 256 MiB campaign, pass the sorted MIRAGE tables to `rcrack` with `--test-plains FILE`. Supply the original synthetic corpus, one distinct plaintext per line. The evaluator derives each target with the 256 MiB profile and compares the bytes it recovers with the corresponding reference plaintext. The output times corpus preparation and table lookup separately. Its final `verified recovery` line gives the numerator, denominator and percentage, including uncovered controls in the denominator.
 
 #### Measuring Argon2id on a campaign node
 
@@ -109,13 +111,13 @@ make argon2bench
 
 `all 10` runs one warm-up and ten measured hashes **per profile**, sequentially. Both profiles hash the bytes of `MIRAGE-benchmark` with salt `MIRAGE-TEST-0001`. Every digest is checked against an independently computed 32-byte reference. A mismatch or allocation error stops the run with a nonzero exit code.
 
-The CSV records the profile, memory in KiB, passes, lanes, sample number and elapsed wall time in milliseconds. Each row measures one call to libargon2, including its memory allocation. Only `baseline` is registered for table generation and lookup. For a separate measurement of hashing and chain steps in the existing 4 MiB engine, `rtgen` also supports:
+The CSV records the profile, memory in KiB, passes, lanes, sample number and elapsed wall time in milliseconds. Each row measures one call to libargon2, including its memory allocation. For a separate measurement of hashing and chain steps in either profile, `rtgen` also supports:
 
 ```bash
 ./rtgen argon2idm4t2p1 numeric 1 4 0 -bench
 ```
 
-This runs 25 hashes followed by 25 chain steps. Add a positive repetition count after `-bench` to change the number of operations per phase. To smoke-test both executables after a build, run `make check-argon2id` from `src/`.
+This runs 25 hashes followed by 25 chain steps. Add a positive repetition count after `-bench` to change the number of operations per phase. Run `make check-argon2id` from `src/` with Python 3 installed to verify both registered profiles through generation, a reference digest, sorting and lookup in a temporary directory.
 
 ### Fixed-length lowercase passwords
 

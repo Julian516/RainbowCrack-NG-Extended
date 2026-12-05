@@ -9,6 +9,7 @@
 #endif
 
 #include "CrackEngine.h"
+#include "Argon2idProfile.h"
 
 #ifdef _WIN32
 	#include <io.h>
@@ -19,6 +20,12 @@
 #endif
 
 #include <cstring>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <map>
 #include <openssl/md4.h>
 #ifdef _WIN32
 	#pragma comment(lib, "libeay32.lib")
@@ -190,6 +197,83 @@ bool LMPasswordCorrectCase(string sLMPassword, unsigned char* pNTLMHash, string&
 	return fRet;
 }
 
+static void PrintStatistics(CCrackEngine& ce, CHashSet& hs)
+{
+	printf("statistics\n");
+	printf("-------------------------------------------------------\n");
+	printf("plaintext found:          %d of %d (%.2f%%)\n", hs.GetStatHashFound(),
+															hs.GetStatHashTotal(),
+															100.0f * hs.GetStatHashFound() / hs.GetStatHashTotal());
+	printf("total disk access time:   %.2f s\n", ce.GetStatTotalDiskAccessTime());
+	printf("total cryptanalysis time: %.2f s\n", ce.GetStatTotalCryptanalysisTime());
+	printf("total chain walk step:    %d\n",     ce.GetStatTotalChainWalkStep());
+	printf("total false alarm:        %d\n",     ce.GetStatTotalFalseAlarm());
+	printf("total chain walk step due to false alarm: %d\n", ce.GetStatTotalChainWalkStepDueToFalseAlarm());
+	printf("\n");
+}
+
+// Use the original synthetic inputs as ground truth for the MIRAGE recovery rate.
+static int EvaluateMirageCorpus(const vector<string>& tables, const string& corpusPath)
+{
+	std::ifstream corpus(corpusPath, std::ios::binary);
+	if (!corpus) {
+		fprintf(stderr, "cannot open test corpus: %s\n", corpusPath.c_str());
+		return 1;
+	}
+	std::map<string, string> expected;
+	CHashSet targets;
+	using Clock = std::chrono::steady_clock;
+	const auto preparationStart = Clock::now();
+	string plain;
+	while (std::getline(corpus, plain)) {
+		if (!plain.empty() && plain.back() == '\r') plain.pop_back();
+		if (plain.empty() || plain.size() > MAX_PLAIN_LEN) {
+			fprintf(stderr, "invalid plaintext length in test corpus\n");
+			return 1;
+		}
+		std::array<unsigned char, mirage::digestBytes> digest;
+		const int rc = mirage::campaign.hash(plain.data(), plain.size(), digest.data());
+		if (rc != ARGON2_OK) {
+			fprintf(stderr, "Argon2id: %s\n", argon2_error_message(rc));
+			return 1;
+		}
+		const string hash = HexToStr(digest.data(), static_cast<int>(digest.size()));
+		if (!expected.emplace(hash, plain).second) {
+			fprintf(stderr, "duplicate target in test corpus\n");
+			return 1;
+		}
+		targets.AddHash(hash);
+	}
+	if (corpus.bad() || expected.empty()) {
+		fprintf(stderr, "empty or unreadable test corpus\n");
+		return 1;
+	}
+
+	CCrackEngine engine;
+	const auto lookupStart = Clock::now();
+	const std::chrono::duration<double> preparation = lookupStart - preparationStart;
+	printf("test corpus preparation: %.2f s\n", preparation.count());
+	if (!engine.Run(tables, targets)) return 1;
+	const std::chrono::duration<double> lookup = Clock::now() - lookupStart;
+	printf("test corpus lookup: %.2f s\n", lookup.count());
+	size_t found = 0;
+	for (const auto& entry : expected) {
+		string display, bytes;
+		if (!targets.GetPlain(entry.first, display, bytes)) continue;
+		const auto& original = entry.second;
+		if (bytes != HexToStr(reinterpret_cast<const unsigned char*>(original.data()),
+		                      static_cast<int>(original.size()))) {
+			fprintf(stderr, "recovered plaintext differs from the reference\n");
+			return 1;
+		}
+		++found;
+	}
+	PrintStatistics(engine, targets);
+	printf("verified recovery: %zu of %zu (%.2f%%)\n", found, expected.size(),
+	       100.0 * found / expected.size());
+	return 0;
+}
+
 void Usage()
 {
 	Logo();
@@ -197,6 +281,7 @@ void Usage()
 	printf("usage: rcrack rainbow_table_pathname -h hash\n");
 	printf("       rcrack rainbow_table_pathname -l hash_list_file\n");
 	printf("       rcrack rainbow_table_pathname -f pwdump_file\n");
+	printf("       rcrack mirage_table_pathname --test-plains plaintext_file\n");
 	printf("rainbow_table_pathname: pathname of the rainbow table(s), wildchar(*, ?) supported\n");
 	printf("-h hash:                use raw hash as input\n");
 	printf("-l hash_list_file:      use hash list file as input, each hash in a line\n");
@@ -234,11 +319,29 @@ int main(int argc, char* argv[])
 	// vPathName
 	vector<string> vPathName;
 	GetTableList(argc, argv, vPathName);
+	if (sInputType == "--test-plains" && vPathName.size() != static_cast<size_t>(argc - 3)) {
+		fprintf(stderr, "a requested campaign table is missing or is not a regular file\n");
+		return 1;
+	}
 #endif
 	if (vPathName.size() == 0)
 	{
 		printf("no rainbow table found\n");
-		return 0;
+		return sInputType == "--test-plains" ? 1 : 0;
+	}
+
+	const string miragePrefix = string(mirage::campaignRoutine) + "_";
+	const auto campaignTables = std::count_if(vPathName.begin(), vPathName.end(),
+		[&](const string& path) {
+			return std::filesystem::path(path).filename().string().rfind(miragePrefix, 0) == 0;
+		});
+	if (sInputType == "--test-plains" || campaignTables > 0) {
+		if (sInputType != "--test-plains" || static_cast<size_t>(campaignTables) != vPathName.size()) {
+			fprintf(stderr, "use %s tables with --test-plains and the original test corpus\n",
+			        mirage::campaignRoutine);
+			return 1;
+		}
+		return EvaluateMirageCorpus(vPathName, sInput);
 	}
 
 	// fCrackerType, vHash, vUserName, vLMHash
@@ -319,17 +422,7 @@ int main(int argc, char* argv[])
 	ce.Run(vPathName, hs);
 
 	// Statistics
-	printf("statistics\n");
-	printf("-------------------------------------------------------\n");
-	printf("plaintext found:          %d of %d (%.2f%%)\n", hs.GetStatHashFound(),
-															hs.GetStatHashTotal(),
-															100.0f * hs.GetStatHashFound() / hs.GetStatHashTotal());
-	printf("total disk access time:   %.2f s\n", ce.GetStatTotalDiskAccessTime());
-	printf("total cryptanalysis time: %.2f s\n", ce.GetStatTotalCryptanalysisTime());
-	printf("total chain walk step:    %d\n",     ce.GetStatTotalChainWalkStep());
-	printf("total false alarm:        %d\n",     ce.GetStatTotalFalseAlarm());
-	printf("total chain walk step due to false alarm: %d\n", ce.GetStatTotalChainWalkStepDueToFalseAlarm());
-	printf("\n");
+	PrintStatistics(ce, hs);
 
 	// Result
 	printf("result\n");

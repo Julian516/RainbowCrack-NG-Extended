@@ -14,6 +14,7 @@
 	#include <unistd.h>
 #endif
 #include "CoverageBitmap.h"
+#include "Argon2idProfile.h"
 #include "Telemetry.h"
 
 #include <cstring>
@@ -113,6 +114,7 @@ bool Bench(string sHashRoutineName, string sCharsetName, int nPlainLenMin, int n
 	}
 
 	using Clock = std::chrono::steady_clock;
+	const int ratePrecision = sHashRoutineName == mirage::campaignRoutine ? 3 : 0;
 
 	// Bench hash
 	{
@@ -124,7 +126,7 @@ bool Bench(string sHashRoutineName, string sCharsetName, int nPlainLenMin, int n
 		for (int i = 0; i < nLoop; i++)
 			cwc.PlainToHash();
 		const std::chrono::duration<double> elapsed = Clock::now() - start;
-		printf("%s hash speed: %.0f / s\n", sHashRoutineName.c_str(), nLoop / elapsed.count());
+		printf("%s hash speed: %.*f / s\n", sHashRoutineName.c_str(), ratePrecision, nLoop / elapsed.count());
 	}
 
 	// Bench step
@@ -140,7 +142,7 @@ bool Bench(string sHashRoutineName, string sCharsetName, int nPlainLenMin, int n
 			cwc.HashToIndex(i);
 		}
 		const std::chrono::duration<double> elapsed = Clock::now() - start;
-		printf("%s step speed: %.0f / s\n", sHashRoutineName.c_str(), nLoop / elapsed.count());
+		printf("%s step speed: %.*f / s\n", sHashRoutineName.c_str(), ratePrecision, nLoop / elapsed.count());
 	}
 	return true;
 }
@@ -172,7 +174,9 @@ int main(int argc, char* argv[])
 {
 	if (argc >= 7 && strcmp(argv[6], "-bench") == 0)
 	{
-		int repetitions = strcmp(argv[1], "argon2idm4t2p1") == 0 ? 25 : 2500000;
+		const bool isArgon2id = strcmp(argv[1], "argon2idm4t2p1") == 0 ||
+		                        strcmp(argv[1], mirage::campaignRoutine) == 0;
+		int repetitions = isArgon2id ? 25 : 2500000;
 		if (argc > 8)
 		{
 			Usage();
@@ -311,8 +315,8 @@ int main(int argc, char* argv[])
 	// Setup CChainWalkContext
 	if (!CChainWalkContext::SetHashRoutine(sHashRoutineName))
 	{
-		printf("hash routine %s not supported\n", sHashRoutineName.c_str());
-		return 0;
+		fprintf(stderr, "hash routine %s not supported\n", sHashRoutineName.c_str());
+		return 1;
 	}
 	if (!CChainWalkContext::SetPlainCharset(sCharsetName, nPlainLenMin, nPlainLenMax))
 		return 0;
