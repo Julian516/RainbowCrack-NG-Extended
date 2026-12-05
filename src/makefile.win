@@ -5,7 +5,7 @@ LDFLAGS = kernel32.lib gdi32.lib libeay32.lib /nologo /subsystem:console /machin
 all: rtgen rtdump rtsort rcrack
 
 rtgen:
-	cl $(CFLAGS) Public.cpp ChainWalkContext.cpp HashAlgorithm.cpp HashRoutine.cpp RainbowTableGenerate.cpp	\
+	cl $(CFLAGS) Public.cpp ChainWalkContext.cpp HashAlgorithm.cpp HashRoutine.cpp RainbowTableGenerate.cpp Telemetry.cpp	\
 	/link $(LDFLAGS) /out:rtgen.exe
 
 rtdump:

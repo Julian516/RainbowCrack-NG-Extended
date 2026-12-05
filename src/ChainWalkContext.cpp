@@ -9,6 +9,7 @@
 #endif
 
 #include "ChainWalkContext.h"
+#include "Telemetry.h"
 
 #include <cstring>
 #include <ctype.h>
@@ -37,7 +38,7 @@ uint64 CChainWalkContext::m_nReduceOffset;
 
 //////////////////////////////////////////////////////////////////////
 
-CChainWalkContext::CChainWalkContext()
+CChainWalkContext::CChainWalkContext(mirage::WorkerCounters* counters) : m_counters(counters)
 {
 }
 
@@ -431,12 +432,21 @@ void CChainWalkContext::IndexToPlain()
 
 void CChainWalkContext::PlainToHash()
 {
+	if (m_counters) {
+		const auto start = mirage::Telemetry::Clock::now();
+		m_pHashRoutine(m_Plain, m_nPlainLen, m_Hash);
+		const auto duration = mirage::Telemetry::Clock::now() - start;
+		m_counters->hashNanoseconds.add(std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count());
+		m_counters->hashes.add();
+		return;
+	}
 	m_pHashRoutine(m_Plain, m_nPlainLen, m_Hash);
 }
 
 void CChainWalkContext::HashToIndex(int nPos)
 {
 	m_nIndex = (*(uint64*)m_Hash + m_nReduceOffset + nPos) % m_nPlainSpaceTotal;
+	if (m_counters) m_counters->reductions.add();
 }
 
 uint64 CChainWalkContext::GetIndex()

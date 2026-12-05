@@ -129,7 +129,7 @@ Here, `loweralpha 5 5` selects exactly five characters from `a` to `z`, giving *
 ## CLI
 
 ```text
-rtgen HASH CHARSET MIN_LEN MAX_LEN TABLE_INDEX CHAIN_LENGTH CHAIN_COUNT SUFFIX [--threads N]
+rtgen HASH CHARSET MIN_LEN MAX_LEN TABLE_INDEX CHAIN_LENGTH CHAIN_COUNT SUFFIX [--threads N] [--metrics-file PATH] [--metrics-interval N] [--metrics-per-thread]
 ```
 
 - **HASH:** registered algorithm (`sha256`, `argon2idm4t2p1`, etc.).
@@ -140,6 +140,8 @@ rtgen HASH CHARSET MIN_LEN MAX_LEN TABLE_INDEX CHAIN_LENGTH CHAIN_COUNT SUFFIX [
 - **CHAIN_COUNT:** number of chains to generate.
 - **SUFFIX:** identifies an output file.
 - **--threads N:** optional CPU thread count; default is 1.
+
+With `--metrics-file`, the generator writes a Prometheus snapshot at startup, every five seconds by default, and at shutdown. It counts completed chains and successful table writes separately. For worker configuration, collection and acceptance tests, see the [MIRAGE telemetry deployment guide](doc/telemetry.md).
 
 Files follow the naming scheme:
 

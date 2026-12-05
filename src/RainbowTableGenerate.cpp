@@ -14,6 +14,7 @@
 	#include <unistd.h>
 #endif
 #include "CoverageBitmap.h"
+#include "Telemetry.h"
 
 #include <cstring>
 #include <charconv>
@@ -32,6 +33,29 @@
 #include <numeric>
 #include <stdexcept>
 #include <memory>
+#include <filesystem>
+#include <csignal>
+
+namespace {
+std::atomic<int> stopSignal{0};
+static_assert(std::atomic<int>::is_always_lock_free, "signal handler needs a lock-free flag");
+void requestStop(int signal) { stopSignal.store(signal, std::memory_order_relaxed); }
+
+bool safeMetricsPath(const std::string& path, const std::string& table) {
+	namespace fs = std::filesystem;
+	auto output = fs::weakly_canonical(fs::absolute(path));
+	if (fs::exists(output) && !fs::is_regular_file(output)) return false;
+	for (const std::string& name : {table, table + ".coverage.bin", table + ".hashed-coverage.bin", std::string("charset.txt")}) {
+		auto reserved = fs::weakly_canonical(fs::absolute(name));
+#ifdef _WIN32
+		if (CompareStringOrdinal(output.c_str(), -1, reserved.c_str(), -1, TRUE) == CSTR_EQUAL) return false;
+#endif
+		if (output == reserved || (fs::exists(output) && fs::exists(reserved) && fs::equivalent(output, reserved)))
+			return false;
+	}
+	return true;
+}
+}
 
 void Usage()
 {
@@ -60,6 +84,10 @@ void Usage()
 	printf("file_title_suffix:    the string appended to the file title\n");
 	printf("                      add your comment of the generated rainbow table here\n");
 	printf("-bench [repetitions]: time hashes and chain steps (default 25 per phase for Argon2id)\n");
+	printf("generation options: --threads N --start-chain N --coverage\n");
+	printf("  --metrics-file PATH   publish native Prometheus snapshots (default off)\n");
+	printf("  --metrics-interval N  seconds between snapshots (default 5)\n");
+	printf("  --metrics-per-thread  include individual worker counters\n");
 
 	printf("\n");
 	printf("example: rtgen lm alpha 1 7 0 100 16 test\n");
@@ -176,6 +204,7 @@ int main(int argc, char* argv[])
 
 	bool startChainProvided = false;
 	bool coverageEnabled = false;
+	mirage::MetricsOptions metrics;
 
 	// Parse optional arguments
 	for (int i = 9; i < argc; ++i)
@@ -186,6 +215,23 @@ int main(int argc, char* argv[])
 		{
 			coverageEnabled = true;
 		}
+		else if (option == "--metrics-file") {
+			if (++i == argc || !*argv[i] || strncmp(argv[i], "--", 2) == 0) {
+				fprintf(stderr, "--metrics-file requires a path\n");
+				return 1;
+			}
+			metrics.file = argv[i];
+		}
+		else if (option == "--metrics-interval") {
+			if (++i == argc) { fprintf(stderr, "--metrics-interval requires seconds\n"); return 1; }
+			const char* end = argv[i] + strlen(argv[i]);
+			auto parsed = std::from_chars(argv[i], end, metrics.interval);
+			if (parsed.ec != std::errc{} || parsed.ptr != end || metrics.interval < 1) {
+				fprintf(stderr, "--metrics-interval requires a positive integer in seconds\n");
+				return 1;
+			}
+		}
+		else if (option == "--metrics-per-thread") metrics.perThread = true;
 		else if (option == "--threads")
 		{
 			if (i + 1 >= argc)
@@ -299,7 +345,7 @@ int main(int argc, char* argv[])
 
 	// FileName
 	char szFileName[256];
-	sprintf(szFileName, "%s_%s#%d-%d_%d_%dx%d_%s.rt", sHashRoutineName.c_str(),
+	int nameLen = snprintf(szFileName, sizeof(szFileName), "%s_%s#%d-%d_%d_%dx%d_%s.rt", sHashRoutineName.c_str(),
 													  sCharsetName.c_str(),
 													  nPlainLenMin,
 													  nPlainLenMax,
@@ -307,6 +353,10 @@ int main(int argc, char* argv[])
 													  nRainbowChainLen,
 													  nRainbowChainCount,
 													  sFileTitleSuffix.c_str());
+	if (nameLen < 0 || static_cast<size_t>(nameLen) >= sizeof(szFileName)) {
+		fprintf(stderr, "Filename too long\n");
+		return 1;
+	}
 	if (startChainProvided)
 	{
 		// Insert the starting chain ID before the .rt extension
@@ -327,20 +377,42 @@ int main(int argc, char* argv[])
 	}
 
 	// Open file
-	fclose(fopen(szFileName, "a"));
 	FILE* file = fopen(szFileName, "r+b");
+	if (!file && errno == ENOENT) file = fopen(szFileName, "w+bx");
 	if (file == NULL)
 	{
-		printf("failed to create %s\n", szFileName);
-		return 0;
+		perror(szFileName);
+		return 1;
 	}
 
-	// Check existing chains
-	unsigned int nDataLen = GetFileLen(file);
-	nDataLen = nDataLen / 16 * 16;
+	// Each writer call below commits a batch of whole records directly to the file.
+	long bytes;
+	if (setvbuf(file, nullptr, _IONBF, 0) != 0 || fseek(file, 0, SEEK_END) != 0 ||
+	    (bytes = ftell(file)) < 0 || bytes > static_cast<long>(nRainbowChainCount) * 16) {
+		fprintf(stderr, "Cannot resume table with invalid size: %s\n", szFileName);
+		fclose(file);
+		return 1;
+	}
+	const int existing = static_cast<int>(bytes / 16);
+	std::unique_ptr<mirage::Telemetry> telemetry;
+	if (!metrics.file.empty()) {
+		try {
+			if (!safeMetricsPath(metrics.file, szFileName))
+				throw std::invalid_argument("metrics path conflicts with a generation file");
+			std::signal(SIGINT, requestStop);
+			std::signal(SIGTERM, requestStop);
+#ifdef SIGBREAK
+			std::signal(SIGBREAK, requestStop);
+#endif
+			telemetry = std::make_unique<mirage::Telemetry>(metrics, sHashRoutineName, threadCount,
+			                                                nRainbowChainLen, nRainbowChainCount, existing);
+		} catch (const std::exception& e) {
+			fprintf(stderr, "Telemetry disabled: %s\n", e.what());
+		}
+	}
 
 	// Coverage must start from an empty rainbow table
-	if (coverageEnabled && nDataLen > 0)
+	if (coverageEnabled && existing > 0)
 	{
 		fprintf(stderr,
 			"Error: --coverage requires an empty table.\n"
@@ -350,15 +422,20 @@ int main(int argc, char* argv[])
 		return 1;
 	}
 
-	if (nDataLen == nRainbowChainCount * 16)
+	if (existing == nRainbowChainCount)
 	{
 		printf("precomputation of this rainbow table already finished\n");
 		fclose(file);
+		if (telemetry) telemetry->success();
 		return 0;
 	}
-	if (nDataLen > 0)
+	if (existing > 0)
 		printf("continuing from interrupted precomputation...\n");
-	fseek(file, nDataLen, SEEK_SET);
+	if (fseek(file, existing * 16L, SEEK_SET) != 0) {
+		perror(szFileName);
+		fclose(file);
+		return 1;
+	}
 
 	// Generate rainbow table -  multithreaded
 
@@ -366,6 +443,7 @@ int main(int argc, char* argv[])
 		uint64 start;
 		uint64 end;
 	};
+	static_assert(sizeof(ChainRecord) == 16, "legacy .rt record size");
 
 	constexpr int BATCH_SIZE = 1024;
 
@@ -391,7 +469,7 @@ int main(int argc, char* argv[])
 
 	auto t0 = std::chrono::steady_clock::now();
 
-	for (int base = nDataLen / 16;
+	for (int base = existing;
 		base < nRainbowChainCount;
 		base += BATCH_SIZE)
 	{
@@ -400,16 +478,19 @@ int main(int argc, char* argv[])
 		);
 
 		std::vector<ChainRecord> records(count);
+		std::vector<unsigned char> ready(count);
 		std::atomic<int> next{ 0 };
 
 		auto worker = [&](int tid){
-			CChainWalkContext cwc;
+			auto* counters = telemetry ? telemetry->worker(tid) : nullptr;
+			CChainWalkContext cwc(counters);
 
 			while (true) {
 				int slot = next.fetch_add(1);
 
-				if (slot >= count)
+				if (slot >= count || stopSignal.load(std::memory_order_relaxed))
 					break;
+				if (counters) counters->started.add();
 
 				constexpr uint64_t SEED = 20261118ULL;
 
@@ -428,6 +509,7 @@ int main(int argc, char* argv[])
 					pos < nRainbowChainLen - 1;
 					++pos)
 				{
+					if (stopSignal.load(std::memory_order_relaxed)) return;
 					// Record the current candidate before hashing
 					if (coverageEnabled)
 					{
@@ -447,26 +529,39 @@ int main(int argc, char* argv[])
 				}
 
 				records[slot].end = cwc.GetIndex();
+				ready[slot] = 1;
+				if (counters) counters->completed.add();
 			}
 			};
 
 		std::vector<std::thread> threads;
 		threads.reserve(threadCount);
 
-		for (int t = 0; t < threadCount; ++t)
-			threads.emplace_back(worker,t);
+		try {
+			for (int t = 0; t < threadCount; ++t)
+				threads.emplace_back(worker,t);
+		} catch (const std::system_error& e) {
+			fprintf(stderr, "Cannot start worker: %s\n", e.what());
+			for (auto& t : threads) t.join();
+			fclose(file);
+			return 1;
+		}
 
 		for (auto& t : threads)
 			t.join();
 
-		// Single writer: preserve the legacy .rt format
-		for (const auto& record : records) {
-			if (fwrite(&record.start, 1, 8, file) != 8 ||
-				fwrite(&record.end, 1, 8, file) != 8) {
-				fprintf(stderr, "disk write failure\n");
-				fclose(file);
-				return 1;
-			}
+		// Resumption uses a contiguous prefix. Finished slots after a hole must be recomputed.
+		const size_t prefix = std::find(ready.begin(), ready.end(), 0) - ready.begin();
+		const size_t committed = fwrite(records.data(), sizeof(ChainRecord), prefix, file);
+		if (telemetry) telemetry->wrote(static_cast<unsigned>(committed));
+		if (committed != prefix || ferror(file)) {
+			perror("table write");
+			fclose(file);
+			return 1;
+		}
+		if (int sig = stopSignal.load(std::memory_order_relaxed)) {
+			fclose(file);
+			return 128 + sig;
 		}
 
 		int completed = base + count;
@@ -479,7 +574,7 @@ int main(int argc, char* argv[])
 			"\r%d/%d chains | %.2f chains/s",
 			completed,
 			nRainbowChainCount,
-			(completed - static_cast<int>(nDataLen / 16))
+			(completed - existing)
 			/ std::max(elapsed, 1e-9)
 		);
 
@@ -566,9 +661,8 @@ int main(int argc, char* argv[])
 	}
 
 	// Close
-	fclose(file);
-
-	return 0;
-
+	if (fclose(file) != 0) { perror("table close"); return 1; }
+	if (int sig = stopSignal.load(std::memory_order_relaxed)) return 128 + sig;
+	if (telemetry) telemetry->success();
 	return 0;
 }

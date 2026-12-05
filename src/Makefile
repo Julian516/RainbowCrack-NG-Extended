@@ -5,17 +5,22 @@ all: rtgen rtdump rtsort rcrack argon2bench
 # Build hacks for DragonFlyBSD (run "pkg install openssl" first)
 LDFLAGS += -L/usr/local/lib
 
-ChainWalkContext.o: ChainWalkContext.cpp
+ChainWalkContext.o: ChainWalkContext.cpp ChainWalkContext.h Telemetry.h
 	$(CXX) -c ChainWalkContext.cpp -I/usr/local/include -O3 -o ChainWalkContext.o
 
 HashAlgorithm.o: HashAlgorithm.cpp Argon2idProfile.h
 	$(CXX) -c HashAlgorithm.cpp -I/usr/local/include -O3 -o HashAlgorithm.o
 
+RainbowTableGenerate.o: RainbowTableGenerate.cpp ChainWalkContext.h Telemetry.h
+Telemetry.o: Telemetry.cpp Telemetry.h
+RainbowTableGenerate.o Telemetry.o: CXXFLAGS += -std=c++17 -O3 -pthread
+RainbowTableDump.o CrackEngine.o RainbowCrack.o: ChainWalkContext.h
+
 RainbowCrack.o: RainbowCrack.cpp
 	$(CXX) -c RainbowCrack.cpp -I/usr/local/include -O3 -o RainbowCrack.o
 
-rtgen: $(OBJS)
-	$(CXX) -O3 -pthread $(LDFLAGS) Public.o ChainWalkContext.o HashAlgorithm.o HashRoutine.o RainbowTableGenerate.o -lssl -lcrypto -largon2 -o rtgen
+rtgen: $(OBJS) Telemetry.o
+	$(CXX) -O3 -pthread $(LDFLAGS) Public.o ChainWalkContext.o HashAlgorithm.o HashRoutine.o RainbowTableGenerate.o Telemetry.o -lssl -lcrypto -largon2 -o rtgen
 
 rtdump: $(OBJS)
 	$(CXX) $(LDFLAGS) Public.o ChainWalkContext.o HashAlgorithm.o HashRoutine.o RainbowTableDump.o -lssl -lcrypto -largon2 -o rtdump
@@ -35,4 +40,8 @@ rcrack: $(OBJS)
 	$(CXX) $(LDFLAGS) Public.o ChainWalkContext.o HashAlgorithm.o HashRoutine.o HashSet.o MemoryPool.o ChainWalkSet.o CrackEngine.o RainbowCrack.o -lssl -lcrypto -largon2 -o rcrack
 
 clean:
-	rm -f $(OBJS) rtgen rtdump rtsort rcrack argon2bench
+	rm -f $(OBJS) Telemetry.o rtgen rtdump rtsort rcrack argon2bench
+
+.PHONY: check-telemetry
+check-telemetry: rtgen
+	python3 ../tests/check_telemetry.py

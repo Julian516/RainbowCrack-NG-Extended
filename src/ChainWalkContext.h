@@ -10,10 +10,12 @@
 #include "HashRoutine.h"
 #include "Public.h"
 
+namespace mirage { struct WorkerCounters; }
+
 class CChainWalkContext
 {
 public:
-	CChainWalkContext();
+	explicit CChainWalkContext(mirage::WorkerCounters* counters = nullptr);
 	virtual ~CChainWalkContext();
 
 private:
@@ -34,6 +36,7 @@ private:
 	static uint64 m_nReduceOffset;								// Performance consideration
 
 	// Context
+	mirage::WorkerCounters* m_counters;
 	uint64 m_nIndex;
 	unsigned char m_Plain[MAX_PLAIN_LEN];
 	int m_nPlainLen;
