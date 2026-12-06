@@ -191,6 +191,8 @@ bool LMPasswordCorrectCase(string sLMPassword, unsigned char* pNTLMHash, string&
 
 static void PrintStatistics(CCrackEngine& ce, CHashSet& hs, mirage::RunMetrics& report)
 {
+	auto& peak = report.measurements["peak_lookup_workers_used"];
+	peak = std::max(peak, static_cast<double>(ce.peakLookupWorkers()));
 	report.counters["targets_total"] += hs.GetStatHashTotal();
 	report.counters["targets_found"] += hs.GetStatHashFound();
 	report.counters["candidate_walk_hashes"] += ce.GetStatTotalChainWalkStep();
@@ -214,13 +216,12 @@ static void PrintStatistics(CCrackEngine& ce, CHashSet& hs, mirage::RunMetrics& 
 	printf("\n");
 }
 
-// The reference rows are independent. Keep the table engine and its caches single-owner.
+// Each batch has its own engine. Reference rows are checked in their original order.
 static int evaluateCorpus(const vector<string>& tables, const string& path,
                           std::optional<mirage::Argon2idProfile> profile, mirage::RunMetrics& run)
 {
 	using Clock = std::chrono::steady_clock;
-	run.parameters["lookup_threads"] = "1";
-	return mirage::readCorpus(path,tables,run,[&](const vector<string>& plains) {
+	return mirage::readCorpus(path, tables, run, [&](const vector<string>& plains) {
 		const auto start = Clock::now();
 		const int used = std::min<int>(run.threads,static_cast<int>(plains.size()));
 		if (profile) run.requireMemory(std::uint64_t(profile->memoryKiB)*1024*used);
@@ -243,7 +244,7 @@ static int evaluateCorpus(const vector<string>& tables, const string& path,
 		run.counters["reference_threads_used"] = std::max<std::uint64_t>(used,run.counters["reference_threads_used"]);
 		CHashSet targets;
 		for (const auto& hash : hashes) targets.AddHash(hash);
-		CCrackEngine engine(run.memoryLimit);
+		CCrackEngine engine(run.memoryLimit, run.threads);
 		const auto lookup = Clock::now();
 		run.measurements["preparation_seconds"] += std::chrono::duration<double>(lookup-start).count();
 		const bool ok = engine.Run(tables,targets);
@@ -271,8 +272,10 @@ void Usage()
 	printf("       rcrack rainbow_table_pathname -l hash_list_file\n");
 	printf("       rcrack rainbow_table_pathname -f pwdump_file\n");
 	printf("       rcrack reference_table_pathname --test-plains plaintext_file\n");
+	printf("       rcrack --check-corpus plaintext_file\n");
 	printf("options: --metrics-json PATH --memory-limit MiB\n");
-	printf("--test-plains: --threads N for reference hashing, --argon2-{m,t,p} for profile checks. Table lookup uses one thread.\n");
+	printf("--test-plains: --threads N for reference hashing and table lookup (default 1), --argon2-{m,t,p} for profile checks\n");
+	printf("-h, -l, -f and --check-corpus use one thread.\n");
 	printf("rainbow_table_pathname: pathname of the rainbow table(s), wildchar(*, ?) supported\n");
 	printf("-h hash:                use raw hash as input\n");
 	printf("-l hash_list_file:      use hash list file as input, each hash in a line\n");
@@ -286,8 +289,10 @@ void Usage()
 static int lookup(int argc, char* argv[], mirage::RunMetrics& report)
 {
 	if (argc == 3 && string(argv[1]) == "--check-corpus") {
-		if (report.argonMemory || report.argonPasses || report.argonLanes || report.threads != 1)
-			throw std::invalid_argument("format validation uses a single reader");
+		if (report.threads != 1)
+			throw std::invalid_argument("--check-corpus uses a single reader");
+		if (report.argonMemory || report.argonPasses || report.argonLanes)
+			throw std::invalid_argument("--check-corpus does not take Argon2id parameters");
 		report.parameters["input_mode"] = "check-corpus";
 		return mirage::readCorpus(argv[2],{},report);
 	}
@@ -330,6 +335,8 @@ static int lookup(int argc, char* argv[], mirage::RunMetrics& report)
 	if (!corpusMode && (report.resume || !report.resultsPath.empty() || report.batchSpecified))
 		throw std::invalid_argument("batch output and resume require a reference corpus");
 	if (!corpusMode && report.threads != 1) throw std::invalid_argument("--threads > 1 is supported for reference corpus validation");
+	report.parameters["lookup_threads"] = std::to_string(report.threads);
+	report.measurements["peak_lookup_workers_used"] = 0;
 	std::optional<mirage::Argon2idProfile> corpusProfile;
 	for (const auto& path : vPathName) {
 		report.protect(path);
@@ -428,7 +435,7 @@ static int lookup(int argc, char* argv[], mirage::RunMetrics& report)
 	}
 
 	// Run
-	CCrackEngine ce(report.memoryLimit);
+	CCrackEngine ce(report.memoryLimit, report.threads);
 	bool searched = ce.Run(vPathName, hs);
 
 	// Statistics

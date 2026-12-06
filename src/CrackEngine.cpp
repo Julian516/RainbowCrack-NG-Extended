@@ -5,32 +5,55 @@
 */
 
 #ifdef _WIN32
-	#pragma warning(disable : 4786)
+#pragma warning(disable : 4786)
 #endif
 
 #include "CrackEngine.h"
+#include "Workers.h"
+#include <algorithm>
+#include <functional>
 #include <memory>
 
 #include <time.h>
 
-CCrackEngine::CCrackEngine(std::uint64_t memoryLimit) : m_memoryLimit(memoryLimit)
+namespace
+{
+	struct LookupStats
+	{
+		bool handledTargets = false;
+		std::uint64_t chainWalkStep = 0;
+		std::uint64_t falseAlarm = 0;
+		std::uint64_t chainWalkStepDueToFalseAlarm = 0;
+		std::uint64_t alarmHashes = 0;
+	};
+
+	struct FoundPlain
+	{
+		int    nHashIndex;
+		string sPlain;
+		string sBinary;
+	};
+}
+
+CCrackEngine::CCrackEngine(std::uint64_t memoryLimit, int nThreads)
+	: m_memoryLimit(memoryLimit), m_nThreads(std::max(1, nThreads))
 {
 	ResetStatistics();
 }
 
 CCrackEngine::~CCrackEngine()
-{
-}
+{}
 
 //////////////////////////////////////////////////////////////////////
 
 void CCrackEngine::ResetStatistics()
 {
+	m_peakLookupWorkers = 0;
 	m_alarmHashes = m_tableValidationHashes = 0;
-	m_fTotalDiskAccessTime               = 0.0f;
-	m_fTotalCryptanalysisTime            = 0.0f;
-	m_nTotalChainWalkStep                = 0;
-	m_nTotalFalseAlarm                   = 0;
+	m_fTotalDiskAccessTime = 0.0f;
+	m_fTotalCryptanalysisTime = 0.0f;
+	m_nTotalChainWalkStep = 0;
+	m_nTotalFalseAlarm = 0;
 	m_nTotalChainWalkStepDueToFalseAlarm = 0;
 }
 
@@ -53,13 +76,13 @@ int CCrackEngine::BinarySearch(RainbowChain* pChain, int nRainbowChainCount, uin
 }
 
 void CCrackEngine::GetChainIndexRangeWithSameEndpoint(RainbowChain* pChain,
-		int nRainbowChainCount,
-		int nMatchingIndexE,
-		int& nMatchingIndexEFrom,
-		int& nMatchingIndexETo)
+	int nRainbowChainCount,
+	int nMatchingIndexE,
+	int& nMatchingIndexEFrom,
+	int& nMatchingIndexETo)
 {
 	nMatchingIndexEFrom = nMatchingIndexE;
-	nMatchingIndexETo   = nMatchingIndexE;
+	nMatchingIndexETo = nMatchingIndexE;
 	while (nMatchingIndexEFrom > 0)
 	{
 		if (pChain[nMatchingIndexEFrom - 1].nIndexE == pChain[nMatchingIndexE].nIndexE)
@@ -76,7 +99,9 @@ void CCrackEngine::GetChainIndexRangeWithSameEndpoint(RainbowChain* pChain,
 	}
 }
 
-bool CCrackEngine::CheckAlarm(RainbowChain* pChain, int nGuessedPos, unsigned char* pHash, CHashSet& hs)
+// Thread-local: touches no shared state, hands the plaintext back to the caller.
+bool CCrackEngine::CheckAlarm(RainbowChain* pChain, int nGuessedPos, unsigned char* pHash,
+	string& sPlain, string& sBinary)
 {
 	CChainWalkContext cwc;
 	cwc.SetIndex(pChain->nIndexS);
@@ -91,8 +116,8 @@ bool CCrackEngine::CheckAlarm(RainbowChain* pChain, int nGuessedPos, unsigned ch
 	cwc.PlainToHash();
 	if (cwc.CheckHash(pHash))
 	{
-		printf("plaintext of %s is %s\n", cwc.GetHash().c_str(), cwc.GetPlain().c_str());
-		hs.SetPlain(cwc.GetHash(), cwc.GetPlain(), cwc.GetBinary());
+		sPlain = cwc.GetPlain();
+		sBinary = cwc.GetBinary();
 		return true;
 	}
 
@@ -104,93 +129,133 @@ void CCrackEngine::SearchTableChunk(RainbowChain* pChain, int nRainbowChainLen, 
 	vector<string> vHash;
 	hs.GetLeftHashWithLen(vHash, CChainWalkContext::GetHashLen());
 	printf("searching for %lu hash%s...\n", vHash.size(),
-			vHash.size() > 1 ? "es" : "");
+		vHash.size() > 1 ? "es" : "");
 
-	std::uint64_t nChainWalkStep = 0;
-	std::uint64_t nFalseAlarm = 0;
-	std::uint64_t nChainWalkStepDueToFalseAlarm = 0;
+	// Nothing left for this table: hs is never touched inside the workers, so
+	// the snapshot above is the only hash-set access in this function.
+	if (vHash.empty())
+		return;
 
-	int nHashIndex;
-	for (nHashIndex = 0; nHashIndex < vHash.size(); nHashIndex++)
-	{
-		unsigned char TargetHash[MAX_HASH_LEN];
-		int nHashLen;
-		ParseHash(vHash[nHashIndex], TargetHash, nHashLen);
-		if (nHashLen != CChainWalkContext::GetHashLen())
-			printf("debug: nHashLen mismatch\n");
+	const int nWorkers = m_nWorkers;
 
-		// Rqeuest ChainWalk
-		bool fNewlyGenerated;
-		uint64* pStartPosIndexE = m_cws.RequestWalk(TargetHash,
-													nHashLen,
-													CChainWalkContext::GetHashRoutineName(),
-													CChainWalkContext::GetPlainCharsetName(),
-													CChainWalkContext::GetPlainLenMin(),
-													CChainWalkContext::GetPlainLenMax(),
-													CChainWalkContext::GetRainbowTableIndex(),
-													nRainbowChainLen,
-													fNewlyGenerated);
-		//printf("debug: using %s walk for %s\n", fNewlyGenerated ? "newly generated" : "existing",
-		//										vHash[nHashIndex].c_str());
+	// Shard by hash value rather than by position. The left-hash list shrinks
+	// from table to table, but a hash keeps the same worker for the whole run,
+	// so its cached walk is still hit later and the result never depends on
+	// scheduling.
+	vector<vector<int>> vShard(nWorkers);
+	int i;
+	for (i = 0; i < vHash.size(); i++)
+		vShard[std::hash<string>()(vHash[i]) % nWorkers].push_back(i);
 
-		// Walk
-		int nPos;
-		for (nPos = nRainbowChainLen - 2; nPos >= 0; nPos--)
+	vector<LookupStats>        vStats(nWorkers);
+	vector<vector<FoundPlain>> vFound(nWorkers);
+
+	mirage::runWorkers(nWorkers, [&](int nTid) {
+		CChainWalkSet& cws = *m_vCws[nTid];
+		LookupStats& st = vStats[nTid];
+		st.handledTargets = !vShard[nTid].empty();
+
+		for (int nHashIndex : vShard[nTid])
 		{
-			if (fNewlyGenerated)
+			unsigned char TargetHash[MAX_HASH_LEN];
+			int nHashLen;
+			ParseHash(vHash[nHashIndex], TargetHash, nHashLen);
+			if (nHashLen != CChainWalkContext::GetHashLen())
+				printf("debug: nHashLen mismatch\n");
+
+			// Request ChainWalk
+			bool fNewlyGenerated;
+			uint64* pStartPosIndexE = cws.RequestWalk(TargetHash,
+				nHashLen,
+				CChainWalkContext::GetHashRoutineName(),
+				CChainWalkContext::GetPlainCharsetName(),
+				CChainWalkContext::GetPlainLenMin(),
+				CChainWalkContext::GetPlainLenMax(),
+				CChainWalkContext::GetRainbowTableIndex(),
+				nRainbowChainLen,
+				fNewlyGenerated);
+
+			// Walk
+			int nPos;
+			for (nPos = nRainbowChainLen - 2; nPos >= 0; nPos--)
 			{
-				CChainWalkContext cwc;
-				cwc.SetHash(TargetHash);
-				cwc.HashToIndex(nPos);
-				int i;
-				for (i = nPos + 1; i <= nRainbowChainLen - 2; i++)
+				if (fNewlyGenerated)
 				{
-					cwc.IndexToPlain();
-					cwc.PlainToHash();
-					cwc.HashToIndex(i);
+					CChainWalkContext cwc;
+					cwc.SetHash(TargetHash);
+					cwc.HashToIndex(nPos);
+					int j;
+					for (j = nPos + 1; j <= nRainbowChainLen - 2; j++)
+					{
+						cwc.IndexToPlain();
+						cwc.PlainToHash();
+						cwc.HashToIndex(j);
+					}
+
+					pStartPosIndexE[nPos] = cwc.GetIndex();
+					st.chainWalkStep += nRainbowChainLen - 2 - nPos;
 				}
+				uint64 nIndexEOfCurPos = pStartPosIndexE[nPos];
 
-				pStartPosIndexE[nPos] = cwc.GetIndex();
-				nChainWalkStep += nRainbowChainLen - 2 - nPos;
-			}
-			uint64 nIndexEOfCurPos = pStartPosIndexE[nPos];
-
-			// Search matching nIndexE
-			int nMatchingIndexE = BinarySearch(pChain, nRainbowChainCount, nIndexEOfCurPos);
-			if (nMatchingIndexE != -1)
-			{
-				int nMatchingIndexEFrom, nMatchingIndexETo;
-				GetChainIndexRangeWithSameEndpoint(pChain, nRainbowChainCount,
+				// Search matching nIndexE
+				int nMatchingIndexE = BinarySearch(pChain, nRainbowChainCount, nIndexEOfCurPos);
+				if (nMatchingIndexE != -1)
+				{
+					int nMatchingIndexEFrom, nMatchingIndexETo;
+					GetChainIndexRangeWithSameEndpoint(pChain, nRainbowChainCount,
 						nMatchingIndexE,
 						nMatchingIndexEFrom, nMatchingIndexETo);
-				int i;
-				for (i = nMatchingIndexEFrom; i <= nMatchingIndexETo; i++)
-				{
-					m_alarmHashes += nPos + 1;
-					if (CheckAlarm(pChain + i, nPos, TargetHash, hs))
+					int k;
+					for (k = nMatchingIndexEFrom; k <= nMatchingIndexETo; k++)
 					{
-						//printf("debug: discarding walk for %s\n", vHash[nHashIndex].c_str());
-						m_cws.DiscardWalk(pStartPosIndexE);
-						goto NEXT_HASH;
-					}
-					else
-					{
-						nChainWalkStepDueToFalseAlarm += nPos + 1;
-						nFalseAlarm++;
+						st.alarmHashes += nPos + 1;
+						FoundPlain f;
+						f.nHashIndex = nHashIndex;
+						if (CheckAlarm(pChain + k, nPos, TargetHash, f.sPlain, f.sBinary))
+						{
+							vFound[nTid].push_back(std::move(f));
+							cws.DiscardWalk(pStartPosIndexE);
+							goto NEXT_HASH;
+						}
+						else
+						{
+							st.chainWalkStepDueToFalseAlarm += nPos + 1;
+							st.falseAlarm++;
+						}
 					}
 				}
 			}
+		NEXT_HASH:;
 		}
-NEXT_HASH:;
+		});
+
+	// Reduce per-worker counters, then apply results serially in input order.
+	// Chosen plaintext, print order and statistics stay identical to a
+	// single-threaded run.
+	const int busy = static_cast<int>(std::count_if(vStats.begin(), vStats.end(),
+		[](const LookupStats& st) { return st.handledTargets; }));
+	m_peakLookupWorkers = std::max(m_peakLookupWorkers, busy);
+	for (const LookupStats& st : vStats)
+	{
+		m_nTotalChainWalkStep += st.chainWalkStep;
+		m_nTotalFalseAlarm += st.falseAlarm;
+		m_nTotalChainWalkStepDueToFalseAlarm += st.chainWalkStepDueToFalseAlarm;
+		m_alarmHashes += st.alarmHashes;
 	}
 
-	//printf("debug: chain walk step: %d\n", nChainWalkStep);
-	//printf("debug: false alarm: %d\n", nFalseAlarm);
-	//printf("debug: chain walk step due to false alarm: %d\n", nChainWalkStepDueToFalseAlarm);
+	vector<FoundPlain> vAll;
+	for (vector<FoundPlain>& v : vFound)
+		for (FoundPlain& f : v)
+			vAll.push_back(std::move(f));
 
-	m_nTotalChainWalkStep += nChainWalkStep;
-	m_nTotalFalseAlarm += nFalseAlarm;
-	m_nTotalChainWalkStepDueToFalseAlarm += nChainWalkStepDueToFalseAlarm;
+	std::sort(vAll.begin(), vAll.end(),
+		[](const FoundPlain& a, const FoundPlain& b) { return a.nHashIndex < b.nHashIndex; });
+
+	for (const FoundPlain& f : vAll)
+	{
+		printf("plaintext of %s is %s\n", vHash[f.nHashIndex].c_str(), f.sPlain.c_str());
+		hs.SetPlain(vHash[f.nHashIndex], f.sPlain, f.sBinary);
+	}
 }
 
 bool CCrackEngine::SearchRainbowTable(string sPathName, CHashSet& hs)
@@ -227,11 +292,11 @@ bool CCrackEngine::SearchRainbowTable(string sPathName, CHashSet& hs)
 	FILE* file = fopen(sPathName.c_str(), "rb");
 	if (file != NULL)
 	{
-		std::unique_ptr<FILE, decltype(&fclose)> owner(file,fclose);
+		std::unique_ptr<FILE, decltype(&fclose)> owner(file, fclose);
 		// File length check
 		unsigned int nFileLen = GetFileLen(file);
 		if (nRainbowChainCount <= 0 || nFileLen % 16 != 0 ||
-		    static_cast<unsigned>(nRainbowChainCount) != nFileLen / 16)
+			static_cast<unsigned>(nRainbowChainCount) != nFileLen / 16)
 			printf("file length mismatch\n");
 		else
 		{
@@ -347,6 +412,12 @@ bool CCrackEngine::Run(vector<string> vPathName, CHashSet& hs)
 				vPathName[j + 1] = sTemp;
 			}
 		}
+
+	// Keep one cache per worker for the lifetime of this batch.
+	m_nWorkers = std::max(1, std::min<int>(m_nThreads, hs.GetStatHashTotal()));
+	m_vCws.clear();
+	for (i = 0; i < m_nWorkers; i++)
+		m_vCws.push_back(std::make_unique<CChainWalkSet>());
 
 	// Run
 	bool success = true;

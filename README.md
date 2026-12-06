@@ -102,7 +102,7 @@ printf '0\n2\n7\n9\n' > controls.txt
 ./rcrack "$table" --test-plains controls.txt --threads 2 --batch-size 2 --results controls.csv --metrics-json lookup.json
 ```
 
-The example requests 64 KiB per hash. `--argon2-p` sets the lanes within a hash. `--threads` controls independent work in the executable. For SHA-256 and Argon2id reference corpora, the evaluator derives reference digests concurrently and checks recovered bytes against the original inputs. Table lookup runs on one thread. Raw inputs use the historical sequential modes. Custom and 256 MiB Argon2id tables take known reference inputs through `--test-plains`.
+The example requests 64 KiB per hash. `--argon2-p` sets the lanes within a hash. `--threads` controls independent work in the executable. For SHA-256 and Argon2id, `rcrack --test-plains --threads N` uses up to N workers for reference hashing and table lookup. Each result is checked against the original bytes. The default is one thread. Raw input modes and the format-only check use one thread. Custom and 256 MiB Argon2id tables take known reference inputs through `--test-plains`.
 
 #### Measuring Argon2id on a campaign node
 
@@ -199,7 +199,7 @@ Keep a table with its sidecars. Newly published complete tables have a `.rt.inte
 | Generation | `hashes` and `reductions` count operations in the current generation. `resume_validation_hashes` counts replay separately. `chains_completed` counts computed endpoints and `chains_written` counts successful record writes. |
 | Coverage (`--coverage`) | For the complete table, `positions_visited = unique_visited + revisits`. `unique_hashed` excludes positions visited only as endpoints. |
 | Sorting | `records_input` is input length in records. `records_published` counts final output. `threads_used` is the maximum used by one block. |
-| Reference lookup | `lookup_hashes_total = candidate_walk_hashes + alarm_verification_hashes`. `false_alarm_hashes` is included in alarm verification. `reference_hashes` and `table_validation_hashes` are separate. Target counts sum distinct hashes per batch. |
+| Reference lookup | `lookup_hashes_total = candidate_walk_hashes + alarm_verification_hashes`. `false_alarm_hashes` is included in alarm verification. `reference_hashes` and `table_validation_hashes` are separate. Target counts sum distinct hashes per batch. `parameters.lookup_threads` is the requested limit. `measurements.peak_lookup_workers_used` is the largest number of workers that handled targets in a single table chunk during this invocation. |
 | Corpus progress | `rows_processed` measures the current invocation. `rows_committed_total = rows_resumed + rows_processed`. `verified_found` includes previously committed matches. Throughput uses this invocation's rows and wall time. |
 
 ### Native verification

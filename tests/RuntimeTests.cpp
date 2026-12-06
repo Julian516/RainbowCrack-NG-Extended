@@ -217,11 +217,53 @@ void endpointCoverage(const std::string& algorithm, const std::array<unsigned,2>
             "an endpoint-only digit was counted as recovered, or a start was missed");
     require(number(one,"reference_threads_used")==1 && number(four,"reference_threads_used")==4 &&
             number(four,"verified_found")==2,"reference worker or match count");
+    require(number(one,"peak_lookup_workers_used")==1 && number(four,"peak_lookup_workers_used")>1 &&
+            number(four,"peak_lookup_workers_used")<=4,"parallel lookup did not process these controls");
     for (auto key : {"targets_total","targets_found","false_alarms","false_alarm_hashes","alarm_verification_hashes","lookup_hashes_total"})
         require(number(one,key)==number(four,key),key);
     require(number(four,"false_alarm_hashes")==number(four,"false_alarms") &&
             number(four,"alarm_verification_hashes")==number(four,"false_alarms")+2,"one hash per alarm");
     std::cout << "OK " << algorithm << " endpoint-only controls, 2/10 found, 1 and 4 reference threads\n";
+}
+
+void multiTableReferences() {
+    const std::string prefix = "sha256_numeric#1-1_0_3x10_multi";
+    for (const std::string suffix : {"A","B"}) {
+        run("rtgen", {"sha256","numeric","1","1","0","3","10","multi"+suffix});
+        run("rtsort", {prefix+suffix+".rt"});
+    }
+#ifdef _WIN32
+    Args tables{prefix+"?.rt"};
+#else
+    Args tables{prefix+"A.rt",prefix+"B.rt"};
+#endif
+    std::string controls, expected = "row,status\n";
+    for (int digit=0; digit<10; ++digit) {
+        controls += std::to_string(digit)+"\n";
+        expected += std::to_string(digit+1)+",found\n";
+    }
+    write("multi.txt",controls+"outside-0\noutside-1\n");
+    expected += "11,missing\n12,missing\n";
+    const auto args = with(tables, {"--test-plains","multi.txt"});
+    for (const int threads : {1,2,4}) {
+        const auto csv = "multi-"+std::to_string(threads)+".csv";
+        const auto json = run("rcrack",with(args,{"--threads",std::to_string(threads),"--results",csv}));
+        require(read(csv)==expected && number(json,"tables_requested")==2 &&
+                number(json,"verified_found")==10, "multi-table results");
+        require(number(json,"peak_lookup_workers_used")==threads, "occupied lookup workers");
+        require(number(json,"candidate_walk_hashes")==6 && number(json,"false_alarms")==22 &&
+                number(json,"alarm_verification_hashes")==55 && number(json,"lookup_hashes_total")==61,
+                "multi-table work changed with the thread count");
+    }
+    write("duplicates.txt","7\n7\n7\n7\n");
+    const auto duplicates = run("rcrack",with(tables,{"--test-plains","duplicates.txt","--threads","4"}));
+    require(number(duplicates,"reference_threads_used")==4 && number(duplicates,"peak_lookup_workers_used")==1 &&
+            number(duplicates,"verified_found")==4, "duplicate rows and occupied lookup workers");
+    const auto format = run("rcrack",{"--check-corpus","multi.txt","--batch-size","3","--results","format.csv"});
+    require(number(format,"rows_processed")==12 && format.find("\"input_mode\":\"check-corpus\"")!=format.npos &&
+            format.find("\"peak_lookup_workers_used\"")==format.npos, "format-only metrics");
+    run("rcrack",{"--check-corpus","multi.txt","--threads","2"},false);
+    std::cout << "OK SHA-256, two tables, 1/2/4 occupied lookup workers, identical rows and operation counts\n";
 }
 
 void sorting(bool benchmark) {
@@ -379,6 +421,7 @@ int main(int argc,char** argv) {
                 reference();
                 endpointCoverage("sha256",{0,3});
                 endpointCoverage("argon2idm4t2p1",{3,3});
+                multiTableReferences();
             }
             sorting(benchmark);
             if (!benchmark) largeCorpus();

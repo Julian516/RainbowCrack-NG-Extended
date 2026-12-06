@@ -239,7 +239,8 @@ int runTool(const char* tool, int argc, char** argv, Entry entry) {
             if (r.tool == "rcrack") std::puts("rcrack TABLE... (-h HASH | -l FILE | -f FILE | --test-plains FILE)\n"
                                              "rcrack --check-corpus FILE\n"
                                              "Corpus options: --results PATH --batch-size N --resume\n"
-                                             "--test-plains uses --threads N for reference hashing. Table lookup uses one thread.");
+                                             "--test-plains uses --threads N for reference hashing and table lookup (default 1).\n"
+                                             "-h, -l, -f and --check-corpus use one thread.");
             if (r.tool != "rtsort") std::puts("Argon2id options: --argon2-m KiB --argon2-t passes --argon2-p lanes");
             std::puts("Common: --threads N --memory-limit MiB --metrics-json PATH --quiet --verbose --help --version");
             code = 0;
