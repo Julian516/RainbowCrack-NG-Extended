@@ -9,7 +9,11 @@
 #endif
 
 #include "CrackEngine.h"
-#include "Argon2idProfile.h"
+#include "TableProfile.h"
+#include "Workers.h"
+#include "Corpus.h"
+#include "TableValidation.h"
+#include <cinttypes>
 
 #ifdef _WIN32
 	#include <io.h>
@@ -39,12 +43,12 @@ void GetTableList(string sWildCharPathName, vector<string>& vPathName)
 	vPathName.clear();
 
 	string sPath;
-	int n = sWildCharPathName.find_last_of('\\');
+	int n = sWildCharPathName.find_last_of("/\\\\");
 	if (n != -1)
 		sPath = sWildCharPathName.substr(0, n + 1);
 
 	_finddata_t fd;
-	long handle = _findfirst(sWildCharPathName.c_str(), &fd);
+	intptr_t handle = _findfirst(sWildCharPathName.c_str(), &fd);
 	if (handle != -1)
 	{
 		do
@@ -118,28 +122,16 @@ void LoadLMHashFromPwdumpFile(string sPathName, vector<string>& vUserName, vecto
 		for (i = 0; i < vLine.size(); i++)
 		{
 			vector<string> vPart;
-			if (SeperateString(vLine[i], "::::", vPart))
-			{
-				string sUserName = vPart[0];
-				string sLMHash   = vPart[2];
-				string sNTLMHash = vPart[3];
-
-				if (sLMHash.size() == 32 && sNTLMHash.size() == 32)
-				{
-					if (NormalizeHash(sLMHash) && NormalizeHash(sNTLMHash))
-					{
-						vUserName.push_back(sUserName);
-						vLMHash.push_back(sLMHash);
-						vNTLMHash.push_back(sNTLMHash);
-					}
-					else
-						printf("invalid lm/ntlm hash %s:%s\n", sLMHash.c_str(), sNTLMHash.c_str());
-				}
-			}
+			if (!SeperateString(vLine[i], "::::", vPart) || vPart[2].size() != 32 || vPart[3].size() != 32 ||
+			    !NormalizeHash(vPart[2]) || !NormalizeHash(vPart[3]))
+				throw std::invalid_argument("invalid pwdump record at row "+std::to_string(i+1));
+			vUserName.push_back(vPart[0]);
+			vLMHash.push_back(vPart[2]);
+			vNTLMHash.push_back(vPart[3]);
 		}
 	}
 	else
-		printf("can't open %s\n", sPathName.c_str());
+		throw std::runtime_error("cannot open "+sPathName);
 }
 
 bool NTLMPasswordSeek(unsigned char* pLMPassword, int nLMPasswordLen, int nLMPasswordNext,
@@ -192,13 +184,23 @@ bool LMPasswordCorrectCase(string sLMPassword, unsigned char* pNTLMHash, string&
 		pLMPassword[i * 2 + 1] = 0x00;
 	}
 	bool fRet = NTLMPasswordSeek(pLMPassword, sLMPassword.size(), 0, pNTLMHash, sNTLMPassword);
-	delete pLMPassword;
+	delete[] pLMPassword;
 
 	return fRet;
 }
 
-static void PrintStatistics(CCrackEngine& ce, CHashSet& hs)
+static void PrintStatistics(CCrackEngine& ce, CHashSet& hs, mirage::RunMetrics& report)
 {
+	report.counters["targets_total"] += hs.GetStatHashTotal();
+	report.counters["targets_found"] += hs.GetStatHashFound();
+	report.counters["candidate_walk_hashes"] += ce.GetStatTotalChainWalkStep();
+	report.counters["alarm_verification_hashes"] += ce.alarmHashes();
+	report.counters["false_alarms"] += ce.GetStatTotalFalseAlarm();
+	report.counters["false_alarm_hashes"] += ce.GetStatTotalChainWalkStepDueToFalseAlarm();
+	report.counters["table_validation_hashes"] += ce.tableValidationHashes();
+	report.workUnit = "lookup_hashes";
+	report.counters["lookup_hashes_total"] += ce.GetStatTotalChainWalkStep() + ce.alarmHashes();
+	report.workCount = report.counters["lookup_hashes_total"];
 	printf("statistics\n");
 	printf("-------------------------------------------------------\n");
 	printf("plaintext found:          %d of %d (%.2f%%)\n", hs.GetStatHashFound(),
@@ -206,72 +208,59 @@ static void PrintStatistics(CCrackEngine& ce, CHashSet& hs)
 															100.0f * hs.GetStatHashFound() / hs.GetStatHashTotal());
 	printf("total disk access time:   %.2f s\n", ce.GetStatTotalDiskAccessTime());
 	printf("total cryptanalysis time: %.2f s\n", ce.GetStatTotalCryptanalysisTime());
-	printf("total chain walk step:    %d\n",     ce.GetStatTotalChainWalkStep());
-	printf("total false alarm:        %d\n",     ce.GetStatTotalFalseAlarm());
-	printf("total chain walk step due to false alarm: %d\n", ce.GetStatTotalChainWalkStepDueToFalseAlarm());
+	printf("total chain walk step:    %" PRIu64 "\n",     ce.GetStatTotalChainWalkStep());
+	printf("total false alarm:        %" PRIu64 "\n",     ce.GetStatTotalFalseAlarm());
+	printf("total chain walk step due to false alarm: %" PRIu64 "\n", ce.GetStatTotalChainWalkStepDueToFalseAlarm());
 	printf("\n");
 }
 
-// Use the original synthetic inputs as ground truth for the MIRAGE recovery rate.
-static int EvaluateMirageCorpus(const vector<string>& tables, const string& corpusPath)
+// The reference rows are independent. Keep the table engine and its caches single-owner.
+static int evaluateCorpus(const vector<string>& tables, const string& path,
+                          std::optional<mirage::Argon2idProfile> profile, mirage::RunMetrics& run)
 {
-	std::ifstream corpus(corpusPath, std::ios::binary);
-	if (!corpus) {
-		fprintf(stderr, "cannot open test corpus: %s\n", corpusPath.c_str());
-		return 1;
-	}
-	std::map<string, string> expected;
-	CHashSet targets;
 	using Clock = std::chrono::steady_clock;
-	const auto preparationStart = Clock::now();
-	string plain;
-	while (std::getline(corpus, plain)) {
-		if (!plain.empty() && plain.back() == '\r') plain.pop_back();
-		if (plain.empty() || plain.size() > MAX_PLAIN_LEN) {
-			fprintf(stderr, "invalid plaintext length in test corpus\n");
-			return 1;
+	run.parameters["lookup_threads"] = "1";
+	return mirage::readCorpus(path,tables,run,[&](const vector<string>& plains) {
+		const auto start = Clock::now();
+		const int used = std::min<int>(run.threads,static_cast<int>(plains.size()));
+		if (profile) run.requireMemory(std::uint64_t(profile->memoryKiB)*1024*used);
+		std::vector<string> hashes(plains.size());
+		mirage::runWorkers(used,[&](int tid) {
+			for (size_t i = tid; i < plains.size(); i += used) {
+				if (profile) {
+					std::array<unsigned char,mirage::digestBytes> digest;
+					auto rc = profile->hash(plains[i].data(),plains[i].size(),digest.data());
+					if (rc != ARGON2_OK) throw std::runtime_error(argon2_error_message(rc));
+					hashes[i] = HexToStr(digest.data(),digest.size());
+				} else {
+					mirage::Digest digest;
+					digest.add(plains[i].data(),plains[i].size());
+					hashes[i] = digest.hex();
+				}
+			}
+		});
+		run.counters["reference_hashes"] += plains.size();
+		run.counters["reference_threads_used"] = std::max<std::uint64_t>(used,run.counters["reference_threads_used"]);
+		CHashSet targets;
+		for (const auto& hash : hashes) targets.AddHash(hash);
+		CCrackEngine engine(run.memoryLimit);
+		const auto lookup = Clock::now();
+		run.measurements["preparation_seconds"] += std::chrono::duration<double>(lookup-start).count();
+		const bool ok = engine.Run(tables,targets);
+		PrintStatistics(engine,targets,run);
+		if (!ok) throw std::runtime_error("reference table lookup failed");
+		vector<unsigned char> matches(plains.size());
+		for (size_t i = 0; i < plains.size(); ++i) {
+			string display, bytes;
+			if (!targets.GetPlain(hashes[i],display,bytes)) continue;
+			if (bytes != HexToStr(reinterpret_cast<const unsigned char*>(plains[i].data()),static_cast<int>(plains[i].size())))
+				throw std::runtime_error("recovered bytes differ from reference");
+			matches[i] = 1;
 		}
-		std::array<unsigned char, mirage::digestBytes> digest;
-		const int rc = mirage::campaign.hash(plain.data(), plain.size(), digest.data());
-		if (rc != ARGON2_OK) {
-			fprintf(stderr, "Argon2id: %s\n", argon2_error_message(rc));
-			return 1;
-		}
-		const string hash = HexToStr(digest.data(), static_cast<int>(digest.size()));
-		if (!expected.emplace(hash, plain).second) {
-			fprintf(stderr, "duplicate target in test corpus\n");
-			return 1;
-		}
-		targets.AddHash(hash);
-	}
-	if (corpus.bad() || expected.empty()) {
-		fprintf(stderr, "empty or unreadable test corpus\n");
-		return 1;
-	}
-
-	CCrackEngine engine;
-	const auto lookupStart = Clock::now();
-	const std::chrono::duration<double> preparation = lookupStart - preparationStart;
-	printf("test corpus preparation: %.2f s\n", preparation.count());
-	if (!engine.Run(tables, targets)) return 1;
-	const std::chrono::duration<double> lookup = Clock::now() - lookupStart;
-	printf("test corpus lookup: %.2f s\n", lookup.count());
-	size_t found = 0;
-	for (const auto& entry : expected) {
-		string display, bytes;
-		if (!targets.GetPlain(entry.first, display, bytes)) continue;
-		const auto& original = entry.second;
-		if (bytes != HexToStr(reinterpret_cast<const unsigned char*>(original.data()),
-		                      static_cast<int>(original.size()))) {
-			fprintf(stderr, "recovered plaintext differs from the reference\n");
-			return 1;
-		}
-		++found;
-	}
-	PrintStatistics(engine, targets);
-	printf("verified recovery: %zu of %zu (%.2f%%)\n", found, expected.size(),
-	       100.0 * found / expected.size());
-	return 0;
+		run.measurements["lookup_seconds"] += std::chrono::duration<double>(Clock::now()-lookup).count();
+		run.workUnit = "corpus_rows";
+		return matches;
+	});
 }
 
 void Usage()
@@ -281,7 +270,9 @@ void Usage()
 	printf("usage: rcrack rainbow_table_pathname -h hash\n");
 	printf("       rcrack rainbow_table_pathname -l hash_list_file\n");
 	printf("       rcrack rainbow_table_pathname -f pwdump_file\n");
-	printf("       rcrack mirage_table_pathname --test-plains plaintext_file\n");
+	printf("       rcrack reference_table_pathname --test-plains plaintext_file\n");
+	printf("options: --metrics-json PATH --memory-limit MiB\n");
+	printf("--test-plains: --threads N for reference hashing, --argon2-{m,t,p} for profile checks. Table lookup uses one thread.\n");
 	printf("rainbow_table_pathname: pathname of the rainbow table(s), wildchar(*, ?) supported\n");
 	printf("-h hash:                use raw hash as input\n");
 	printf("-l hash_list_file:      use hash list file as input, each hash in a line\n");
@@ -292,13 +283,19 @@ void Usage()
 	printf("         rcrack *.rt -f hash.txt\n");
 }
 
-int main(int argc, char* argv[])
+static int lookup(int argc, char* argv[], mirage::RunMetrics& report)
 {
+	if (argc == 3 && string(argv[1]) == "--check-corpus") {
+		if (report.argonMemory || report.argonPasses || report.argonLanes || report.threads != 1)
+			throw std::invalid_argument("format validation uses a single reader");
+		report.parameters["input_mode"] = "check-corpus";
+		return mirage::readCorpus(argv[2],{},report);
+	}
 #ifdef _WIN32
 	if (argc != 4)
 	{
 		Usage();
-		return 0;
+		return 1;
 	}
 	string sWildCharPathName = argv[1];
 	string sInputType        = argv[2];
@@ -311,7 +308,7 @@ int main(int argc, char* argv[])
 	if (argc < 4)
 	{
 		Usage();
-		return 0;
+		return 1;
 	}
 	string sInputType        = argv[argc - 2];
 	string sInput            = argv[argc - 1];
@@ -319,31 +316,44 @@ int main(int argc, char* argv[])
 	// vPathName
 	vector<string> vPathName;
 	GetTableList(argc, argv, vPathName);
-	if (sInputType == "--test-plains" && vPathName.size() != static_cast<size_t>(argc - 3)) {
+	if (vPathName.size() != static_cast<size_t>(argc - 3)) {
 		fprintf(stderr, "a requested campaign table is missing or is not a regular file\n");
 		return 1;
 	}
 #endif
-	if (vPathName.size() == 0)
-	{
-		printf("no rainbow table found\n");
-		return sInputType == "--test-plains" ? 1 : 0;
-	}
-
-	const string miragePrefix = string(mirage::campaignRoutine) + "_";
-	const auto campaignTables = std::count_if(vPathName.begin(), vPathName.end(),
-		[&](const string& path) {
-			return std::filesystem::path(path).filename().string().rfind(miragePrefix, 0) == 0;
-		});
-	if (sInputType == "--test-plains" || campaignTables > 0) {
-		if (sInputType != "--test-plains" || static_cast<size_t>(campaignTables) != vPathName.size()) {
-			fprintf(stderr, "use %s tables with --test-plains and the original test corpus\n",
-			        mirage::campaignRoutine);
-			return 1;
+	if (vPathName.empty()) { fprintf(stderr,"no rainbow table found\n"); return 1; }
+	report.protect("charset.txt");
+	if (sInputType != "-h") report.protect(sInput);
+	report.parameters["input_mode"] = sInputType;
+	report.counters["tables_requested"] = vPathName.size();
+	const bool corpusMode = sInputType == "--test-plains";
+	if (!corpusMode && (report.resume || !report.resultsPath.empty() || report.batchSpecified))
+		throw std::invalid_argument("batch output and resume require a reference corpus");
+	if (!corpusMode && report.threads != 1) throw std::invalid_argument("--threads > 1 is supported for reference corpus validation");
+	std::optional<mirage::Argon2idProfile> corpusProfile;
+	for (const auto& path : vPathName) {
+		report.protect(path);
+		for (auto ext : {".argon2",".integrity",".coverage.bin",".hashed-coverage.bin"}) report.protect(path + ext);
+		auto profile = mirage::readProfile(path,report);
+		const auto name = std::filesystem::path(path).filename().string();
+		const auto algorithm = name.substr(0,name.find('_'));
+		auto& label = report.parameters["algorithm"];
+		if (label.empty()) label = algorithm;
+		else if (label != algorithm) label = "mixed";
+		if (!corpusMode && (algorithm == mirage::customRoutine || algorithm == mirage::campaignRoutine))
+			throw std::invalid_argument("use the original test corpus with --test-plains");
+		if (corpusMode) {
+			if (label == "mixed" || (!profile && algorithm != "sha256") || (corpusProfile && (!profile || !(*corpusProfile == *profile))))
+				throw std::invalid_argument("test corpus tables must use the same Argon2id profile");
+			corpusProfile = profile;
+			if (algorithm == mirage::customRoutine) mirage::configuredProfile = profile;
 		}
-		return EvaluateMirageCorpus(vPathName, sInput);
+		mirage::validateTable(path,true,report);
 	}
-
+	if (corpusMode) {
+		if (corpusProfile) mirage::describeProfile(report,*corpusProfile);
+		return evaluateCorpus(vPathName,sInput,corpusProfile,report);
+	}
 	// fCrackerType, vHash, vUserName, vLMHash
 	bool fCrackerType;			// true: hash cracker, false: lm cracker
 	vector<string> vHash;		// hash cracker
@@ -358,7 +368,7 @@ int main(int argc, char* argv[])
 		if (NormalizeHash(sHash))
 			vHash.push_back(sHash);
 		else
-			printf("invalid hash: %s\n", sHash.c_str());
+			throw std::invalid_argument("invalid hexadecimal hash");
 	}
 	else if (sInputType == "-l")
 	{
@@ -375,11 +385,11 @@ int main(int argc, char* argv[])
 				if (NormalizeHash(sHash))
 					vHash.push_back(sHash);
 				else
-					printf("invalid hash: %s\n", sHash.c_str());
+					throw std::invalid_argument("invalid hexadecimal hash");
 			}
 		}
 		else
-			printf("can't open %s\n", sPathName.c_str());
+			throw std::runtime_error("cannot open "+sPathName);
 	}
 	else if (sInputType == "-f")
 	{
@@ -391,13 +401,13 @@ int main(int argc, char* argv[])
 	else
 	{
 		Usage();
-		return 0;
+		return 1;
 	}
 
 	if (fCrackerType && vHash.size() == 0)
-		return 0;
+		return 1;
 	if (!fCrackerType && vLMHash.size() == 0)
-		return 0;
+		return 1;
 
 	// hs
 	CHashSet hs;
@@ -418,11 +428,12 @@ int main(int argc, char* argv[])
 	}
 
 	// Run
-	CCrackEngine ce;
-	ce.Run(vPathName, hs);
+	CCrackEngine ce(report.memoryLimit);
+	bool searched = ce.Run(vPathName, hs);
 
 	// Statistics
-	PrintStatistics(ce, hs);
+	PrintStatistics(ce, hs, report);
+	if (!searched) return 1;
 
 	// Result
 	printf("result\n");
@@ -493,3 +504,5 @@ int main(int argc, char* argv[])
 
 	return 0;
 }
+
+int main(int argc, char** argv) { return mirage::runTool("rcrack",argc,argv,lookup); }

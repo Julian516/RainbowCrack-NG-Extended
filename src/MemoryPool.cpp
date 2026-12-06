@@ -6,24 +6,27 @@
 
 #include "MemoryPool.h"
 #include "Public.h"
+#include <algorithm>
+#include <new>
 
-CMemoryPool::CMemoryPool()
+CMemoryPool::CMemoryPool(std::uint64_t limit)
 {
 	m_pMem = NULL;
 	m_nMemSize = 0;
 
-	unsigned int nAvailPhys = GetAvailPhysMemorySize();
+	auto nAvailPhys = static_cast<unsigned>(std::min<std::uint64_t>(UINT32_MAX,GetAvailPhysMemorySize()));
 	if (nAvailPhys < 16 * 1024 * 1024)
 		m_nMemMax = nAvailPhys / 2;					// Leave some memory for CChainWalkSet
 	else
 		m_nMemMax = nAvailPhys - 8 * 1024 * 1024;	// Leave some memory for CChainWalkSet
+	if (limit) m_nMemMax = static_cast<unsigned>(std::min<std::uint64_t>(m_nMemMax,limit/4));
 }
 
 CMemoryPool::~CMemoryPool()
 {
 	if (m_pMem != NULL)
 	{
-		delete m_pMem;
+		delete[] m_pMem;
 		m_pMem = NULL;
 		m_nMemSize = 0;
 	}
@@ -46,14 +49,14 @@ unsigned char* CMemoryPool::Allocate(unsigned int nFileLen, unsigned int& nAlloc
 	// Free existing memory
 	if (m_pMem != NULL)
 	{
-		delete m_pMem;
+		delete[] m_pMem;
 		m_pMem = NULL;
 		m_nMemSize = 0;
 	}
 
 	// Allocate new memory
 	//printf("allocating %u bytes memory\n", nTargetSize);
-	m_pMem = new unsigned char[nTargetSize];
+	m_pMem = new (std::nothrow) unsigned char[nTargetSize];
 	if (m_pMem != NULL)
 	{
 		m_nMemSize = nTargetSize;

@@ -1,318 +1,254 @@
 /*
-   RainbowCrack - a general propose implementation of Philippe Oechslin's faster time-memory trade-off technique.
-
-   Copyright (C) Zhu Shuanglei <shuanglei@hotmail.com>
+   RainbowCrack - Copyright (C) Zhu Shuanglei <shuanglei@hotmail.com>
+   Sort legacy 16-byte records by endpoint, breaking ties by start index.
 */
-
-#include <cstdlib>
 #include "Public.h"
+#include "RunMetrics.h"
+#include "Workers.h"
+#include "TableValidation.h"
+#include <algorithm>
+#include <csignal>
+#include <optional>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <stdexcept>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
-#define ASSUMED_MIN_MEMORY 32 * 1024 * 1024
-
-/////////////////////////////////////////////////////////////////////////////
-
-/*
-int QuickSortCompare(const void* pElem1, const void* pElem2)
-{
-	uint64 n1 = ((RainbowChain*)pElem1)->nIndexE;
-	uint64 n2 = ((RainbowChain*)pElem2)->nIndexE;
-
-	if (n1 < n2)
-		return -1;
-	else if (n1 == n2)
-		return 0;
-	else
-		return 1;
+namespace fs = std::filesystem;
+namespace {
+static_assert(sizeof(RainbowChain) == 16);
+bool lessRecord(const RainbowChain& a, const RainbowChain& b) {
+    return a.nIndexE != b.nIndexE ? a.nIndexE < b.nIndexE : a.nIndexS < b.nIndexS;
 }
 
-void QuickSort(RainbowChain* pChain, int nRainbowChainCount)
-{
-	qsort(pChain, nRainbowChainCount, 16, QuickSortCompare);	// so slow!
-}
-*/
-
-/////////////////////////////////////////////////////////////////////////////
-
-int QuickSortPartition(RainbowChain* pChain, int nLow, int nHigh)
-{
-	int nRandomIndex = nLow + ((unsigned int)rand() * (RAND_MAX + 1LL) + (unsigned int)rand()) % (nHigh - nLow + 1);
-	RainbowChain TempChain;
-	TempChain = pChain[nLow];
-	pChain[nLow] = pChain[nRandomIndex];
-	pChain[nRandomIndex] = TempChain;
-
-	TempChain = pChain[nLow];
-	uint64 nPivotKey = pChain[nLow].nIndexE;
-	while (nLow < nHigh)
-	{
-		while (nLow < nHigh && pChain[nHigh].nIndexE >= nPivotKey)
-			nHigh--;
-		pChain[nLow] = pChain[nHigh];
-		while (nLow < nHigh && pChain[nLow].nIndexE <= nPivotKey)
-			nLow++;
-		pChain[nHigh] = pChain[nLow];
-	}
-	pChain[nLow] = TempChain;
-	return nLow;
-}
-
-void QuickSort(RainbowChain* pChain, int nLow, int nHigh)
-{
-	if (nLow < nHigh)
-	{
-		int nPivotLoc = QuickSortPartition(pChain, nLow, nHigh);
-		QuickSort(pChain, nLow, nPivotLoc - 1);
-		QuickSort(pChain, nPivotLoc + 1, nHigh);
-	}
-}
-
-/////////////////////////////////////////////////////////////////////////////
-
-#define SORTED_SEGMENT_MAX_CHAIN_IN_MEMORY 1024
-
-class CSortedSegment
-{
+class Runs {
+    fs::path directory;
+    unsigned next = 0;
 public:
-	CSortedSegment(FILE* file, unsigned int nFileChainOffset, int nFileChainCount)
-	{
-		m_nChainCount     = 0;
-		m_nNextChainIndex = 0;
-
-		m_file             = file;
-		m_nFileChainOffset = nFileChainOffset;
-		m_nFileChainCount  = nFileChainCount;
-	}
-
-private:
-	RainbowChain m_Chain[SORTED_SEGMENT_MAX_CHAIN_IN_MEMORY];
-	int m_nChainCount;
-	int m_nNextChainIndex;
-
-	FILE* m_file;
-	unsigned int m_nFileChainOffset;
-	int m_nFileChainCount;
-
-public:
-	RainbowChain* GetNextChain()	// Don't call this if no chain left
-	{
-		if (m_nChainCount == m_nNextChainIndex)
-		{
-			int nChainCountToRead;
-			if (m_nFileChainCount < SORTED_SEGMENT_MAX_CHAIN_IN_MEMORY)
-				nChainCountToRead = m_nFileChainCount;
-			else
-				nChainCountToRead = SORTED_SEGMENT_MAX_CHAIN_IN_MEMORY;
-
-			//printf("reading... (offset = %u, chain count = %d)\n", m_nFileChainOffset, nChainCountToRead);
-			fseek(m_file, m_nFileChainOffset, SEEK_SET);
-			fread(m_Chain, 1, sizeof(RainbowChain) * nChainCountToRead, m_file);
-			m_nChainCount       = nChainCountToRead;
-			m_nNextChainIndex   = 0;
-			m_nFileChainOffset += sizeof(RainbowChain) * nChainCountToRead;
-			m_nFileChainCount  -= nChainCountToRead;
-		}
-
-		return &m_Chain[m_nNextChainIndex];
-	}
-
-	bool RemoveTopChain()	// return whether already empty
-	{
-		m_nNextChainIndex++;
-
-		if (m_nChainCount == m_nNextChainIndex)
-			if (m_nFileChainCount == 0)
-				return true;
-
-		return false;
-	}
+    explicit Runs(const fs::path& table) {
+        for (unsigned id = 0;; ++id) {
+            directory = table.string() + ".sort." + std::to_string(id);
+            if (fs::create_directory(directory)) break;
+        }
+    }
+    fs::path newRun() { return directory / std::to_string(next++); }
+    ~Runs() { std::error_code error; fs::remove_all(directory,error); }
 };
 
-FILE* CreateTemporaryFile(string sPathName, unsigned int nLen)
-{
-	FILE* tempfile = fopen(sPathName.c_str(), "w+b");
-	if (tempfile == NULL)
-	{
-		printf("can't create temporary file %s\n", sPathName.c_str());
-		return NULL;
-	}
+volatile std::sig_atomic_t stop = 0;
+void onSignal(int signal) { stop = signal; }
 
-	// Set proper length - this is not a good method
-	fseek(tempfile, nLen - 4, SEEK_SET);
-	int x;
-	fwrite(&x, 1, 4, tempfile);
-	if (GetFileLen(tempfile) != nLen)
-	{
-		printf("not enough temporary disk space, %u bytes required\n", nLen);
-		fclose(tempfile);
-		remove(sPathName.c_str());
-		return NULL;
-	}
+// Each durable block is published data-first, checksum-last. Merges are reproducible
+// from those blocks and use separate temporary files.
+class SortCheckpoint {
+    fs::path directory;
+public:
+    bool published = false;
+    explicit SortCheckpoint(const fs::path& table) : directory(table.string()+".rtsort-state") {
+        if (fs::is_symlink(fs::symlink_status(directory))) throw std::runtime_error("invalid sort checkpoint directory");
+        auto source = mirage::tableSeal(table);
+        if (fs::create_directory(directory))
+            mirage::atomicText(directory/"source",source);
+        else if (fs::exists(directory/"published") && mirage::smallText(directory/"published") == source)
+            published = true;
+        else if (mirage::smallText(directory/"source") != source)
+            throw std::runtime_error("sort checkpoint refers to different input");
+    }
+    fs::path block(size_t i) const {
+        auto path = directory/("block."+std::to_string(i));
+        if (fs::is_symlink(fs::symlink_status(path))) throw std::runtime_error("invalid sort checkpoint block");
+        return path;
+    }
+    std::uint64_t restore(size_t i) const {
+        auto p = block(i);
+        if (!fs::exists(p.string()+".sha256")) return 0;
+        auto n = fs::file_size(p);
+        if (!n || n%sizeof(RainbowChain) || mirage::smallText(p.string()+".sha256") != mirage::fingerprint(p))
+            throw std::runtime_error("invalid sorted block in checkpoint");
+        return n/sizeof(RainbowChain);
+    }
+    void commit(size_t i) const {
+        auto p = block(i);
+        mirage::atomicText(p.string()+".sha256",mirage::fingerprint(p));
+    }
+    void publishing(const std::string& seal) { mirage::atomicText(directory/"published",seal); }
+    void finish() {
+        // Remove only files owned by this format.
+        for (size_t i = 0; fs::exists(block(i)); ++i) {
+            fs::remove(block(i));
+            fs::remove(block(i).string()+".sha256");
+        }
+        fs::remove(directory/"source");
+        fs::remove(directory/"published");
+        std::error_code error;
+        fs::remove(directory,error);
+    }
+};
 
-	return tempfile;
+void sortBlock(std::vector<RainbowChain>& v, int threads) {
+    const size_t n = v.size();
+    mirage::runWorkers(threads, [&](int t) {
+        std::sort(v.begin() + n*t/threads, v.begin() + n*(t+1)/threads,lessRecord);
+    });
+    for (int width = 1; width < threads; width *= 2) {
+        for (int t = 0; t + width < threads; t += 2*width)
+            std::inplace_merge(v.begin() + n*t/threads, v.begin() + n*(t+width)/threads,
+                               v.begin() + n*std::min(t+2*width,threads)/threads, lessRecord);
+    }
 }
 
-bool PrepareSortedSegment(list<CSortedSegment>& lSS, FILE* file, FILE* tempfile)
-{
-	unsigned int nAvailPhys = GetAvailPhysMemorySize();
-	if (nAvailPhys < ASSUMED_MIN_MEMORY)
-		nAvailPhys = ASSUMED_MIN_MEMORY;
-	nAvailPhys = nAvailPhys / 16 * 16;
-
-	// Allocate memory
-	unsigned char* pMem = new unsigned char[nAvailPhys];
-	if (pMem == NULL)
-	{
-		printf("memory allocation fail\n");
-		return false;
-	}
-
-	// Run
-	unsigned int nFileLen = GetFileLen(file);
-	fseek(file, 0, SEEK_SET);
-	fseek(tempfile, 0, SEEK_SET);
-	int i;
-	for (i = 0; ; i++)
-	{
-		if (ftell(file) == nFileLen)
-			break;
-
-		printf("reading segment #%d...\n", i);
-		unsigned int nRead = fread(pMem, 1, nAvailPhys, file);
-
-		printf("sorting segment #%d...\n", i);
-		QuickSort((RainbowChain*)pMem, 0, nRead / 16 - 1);
-
-		CSortedSegment ss(tempfile, ftell(tempfile), nRead / 16);
-		lSS.push_back(ss);
-
-		printf("writing sorted segment #%d...\n", i);
-		fwrite(pMem, 1, nRead, tempfile);
-	}
-
-	// Free memory
-	delete pMem;
-
-	return true;
+bool nextRecord(std::ifstream& in, RainbowChain& record) {
+    if (in.read(reinterpret_cast<char*>(&record),sizeof(record))) return true;
+    if (in.eof() && !in.bad() && in.gcount() == 0) return false;
+    throw std::runtime_error("incomplete temporary sort record");
 }
 
-void MergeSortedSegment(list<CSortedSegment>& lSS, FILE* file)
-{
-	printf("merging sorted segments...\n");
-
-	fseek(file, 0, SEEK_SET);
-	while (!lSS.empty())
-	{
-		list<CSortedSegment>::iterator MinIt;
-		uint64 nMinIndexE;
-		list<CSortedSegment>::iterator it;
-		for (it = lSS.begin(); it != lSS.end(); it++)
-		{
-			if (it == lSS.begin())
-			{
-				MinIt = it;
-				nMinIndexE = ((*it).GetNextChain())->nIndexE;
-			}
-			else
-			{
-				if (((*it).GetNextChain())->nIndexE < nMinIndexE)
-				{
-					MinIt = it;
-					nMinIndexE = ((*it).GetNextChain())->nIndexE;
-				}
-			}
-		}
-
-		fwrite((*MinIt).GetNextChain(), 1, 16, file);
-
-		if ((*MinIt).RemoveTopChain())
-			lSS.erase(MinIt);
-	}
+void merge(const fs::path& a, const fs::path& b, const fs::path& outPath) {
+    std::ifstream left(a,std::ios::binary), right(b,std::ios::binary);
+    if (!left || !right) throw std::runtime_error("cannot reopen sort run");
+    std::ofstream out(outPath,std::ios::binary);
+    out.exceptions(std::ios::failbit | std::ios::badbit);
+    RainbowChain x{}, y{};
+    bool hasX = nextRecord(left,x), hasY = nextRecord(right,y);
+    while (hasX || hasY) {
+        bool takeLeft = !hasY || (hasX && !lessRecord(y,x));
+        auto& current = takeLeft ? x : y;
+        out.write(reinterpret_cast<const char*>(&current),sizeof(current));
+        if (stop) throw std::runtime_error("sort interrupted");
+        if (takeLeft) hasX = nextRecord(left,x); else hasY = nextRecord(right,y);
+    }
+    out.close();
 }
 
-void ExternalSort(FILE* file, string sTemporaryFilePathName)
-{
-	FILE* tempfile = CreateTemporaryFile(sTemporaryFilePathName, GetFileLen(file));
-	if (tempfile != NULL)
-	{
-		list<CSortedSegment> lSS;
-		if (PrepareSortedSegment(lSS, file, tempfile))
-			MergeSortedSegment(lSS, file);
-		fclose(tempfile);
-		remove(sTemporaryFilePathName.c_str());
-	}
+int sortTable(int argc, char** argv, mirage::RunMetrics& report) {
+    if (argc != 2 || std::string(argv[1]) == "--help") {
+        std::puts("usage: rtsort TABLE [--threads N] [--memory-limit MiB] [--metrics-json PATH]");
+        return argc == 2 ? 0 : 1;
+    }
+    fs::path table = argv[1];
+    report.protect(table.string());
+    report.protect(table.string() + ".argon2");
+    report.protect(table.string() + ".integrity");
+    for (auto ext : {".coverage.bin",".hashed-coverage.bin"}) report.protect(table.string()+ext);
+    report.protect("charset.txt");
+    if (table.extension() != ".rt" || !fs::is_regular_file(table)) throw std::runtime_error("expected a regular table file");
+    table = fs::canonical(table);
+    if (report.verify && report.resume) throw std::invalid_argument("--verify conflicts with --resume");
+    report.protect(table.string()+".lock");
+    std::optional<mirage::FileLock> lock;
+    if (!report.verify) lock.emplace(table.string()+".lock");
+    mirage::validateTable(table.string(),report.verify,report,true);
+    const auto bytes = fs::file_size(table);
+    if (bytes % sizeof(RainbowChain)) throw std::runtime_error("table contains an incomplete record");
+    report.parameters["resume"] = report.resume ? "true" : "false";
+    report.parameters["table"] = table.filename().string();
+    report.workUnit = "records";
+    report.counters["records_input"] = bytes / sizeof(RainbowChain);
+    report.counters["records_published"] = 0;
+    report.counters["threads_used"] = 0;
+    if (report.verify) {
+        report.workUnit = "verified_records";
+        report.workCount = report.counters["records_verified"] = bytes/sizeof(RainbowChain);
+        return 0;
+    }
+    if (!bytes) return 0;
+    const auto budget = report.memoryLimit ? report.memoryLimit : std::max<std::uint64_t>(32ULL<<20,GetAvailPhysMemorySize());
+    // Leave room for merge scratch, thread stacks, streams and the rest of the process.
+    const std::uint64_t capacity = std::max<std::uint64_t>(1, std::min<std::uint64_t>(budget/4,128ULL<<20) / sizeof(RainbowChain));
+    std::ifstream input(table,std::ios::binary);
+    input.exceptions(std::ios::badbit | std::ios::failbit);
+    std::optional<SortCheckpoint> saved;
+    if (report.resume) {
+        saved.emplace(table);
+        if (saved->published) {
+            mirage::verifyRecords(table,true);
+            saved->finish();
+            report.counters["records_already_published"] = bytes/sizeof(RainbowChain);
+            return 0;
+        }
+    }
+    std::signal(SIGINT,onSignal);
+    std::signal(SIGTERM,onSignal);
+#ifdef SIGBREAK
+    std::signal(SIGBREAK,onSignal);
+#endif
+    Runs tmp(table);
+    std::vector<fs::path> runs;
+    auto remaining = bytes / sizeof(RainbowChain);
+    while (saved && remaining) {
+        auto n = saved->restore(runs.size());
+        if (!n) break;
+        if (n > remaining) throw std::runtime_error("sort checkpoint exceeds input size");
+        runs.push_back(saved->block(runs.size()));
+        remaining -= n;
+        report.counters["records_resumed"] += n;
+    }
+    input.seekg(bytes-remaining*sizeof(RainbowChain));
+    while (remaining) {
+        if (stop) return 128+stop;
+        const auto count = static_cast<size_t>(std::min<std::uint64_t>(remaining,capacity));
+        std::vector<RainbowChain> block(count);
+        auto blockBytes = static_cast<std::streamsize>(count*sizeof(RainbowChain));
+        input.read(reinterpret_cast<char*>(block.data()),blockBytes);
+        // Keep small tables sequential; a parallel task needs at least 16K records.
+        int workers = std::min(report.threads, std::max(1,int(count/16384)));
+        sortBlock(block,workers);
+        report.counters["threads_used"] = std::max<std::uint64_t>(report.counters["threads_used"],workers);
+        runs.push_back(saved ? saved->block(runs.size()) : tmp.newRun());
+        std::ofstream out(runs.back(),std::ios::binary);
+        out.exceptions(std::ios::badbit | std::ios::failbit);
+        out.write(reinterpret_cast<const char*>(block.data()),blockBytes);
+        out.close();
+        if (saved) saved->commit(runs.size()-1);
+        remaining -= count;
+    }
+    input.close();
+    report.counters["initial_runs"] = runs.size();
+    while (runs.size() > 1) {
+        std::vector<fs::path> merged;
+        for (size_t i = 0; i < runs.size(); i += 2) {
+            if (i+1 == runs.size()) { merged.push_back(runs[i]); break; }
+            auto output = tmp.newRun();
+            try { merge(runs[i],runs[i+1],output); }
+            catch (...) { if (stop) return 128+stop; throw; }
+            merged.push_back(output);
+            for (const auto& p : {runs[i],runs[i+1]})
+                if (!saved || p.parent_path() == output.parent_path()) fs::remove(p);
+        }
+        runs.swap(merged);
+    }
+    if (fs::file_size(runs.front()) != bytes || fs::file_size(table) != bytes)
+        throw std::runtime_error("table size changed while sorting");
+    mirage::verifyRecords(runs.front(),true);
+    auto before = mirage::tableSeal(table);
+    auto after = before;
+    after.replace(after.find('\n') + 1,64,mirage::fingerprint(runs.front()));
+    // Both versions are valid across the crash window between the two renames.
+    if (stop) return 128+stop;
+    if (saved) {
+        saved->publishing(after);
+        // Keep the last durable block available until the sorted table is published.
+        if (runs.front() == saved->block(0)) {
+            auto copy = tmp.newRun();
+            fs::copy_file(runs.front(),copy);
+            runs.front() = copy;
+        }
+    }
+    mirage::atomicText(table.string()+".integrity",before + "or\n" + after);
+    fs::permissions(runs.front(),fs::status(table).permissions());
+#ifdef _WIN32
+    if (!MoveFileExW(runs.front().c_str(),table.c_str(),MOVEFILE_REPLACE_EXISTING))
+        throw std::runtime_error("cannot publish sorted table");
+#else
+    fs::rename(runs.front(),table);
+#endif
+    mirage::atomicText(table.string()+".integrity",after);
+    if (saved) saved->finish();
+    report.workCount = report.counters["records_published"] = bytes/sizeof(RainbowChain);
+    return 0;
 }
-
-/////////////////////////////////////////////////////////////////////////////
-
-int main(int argc, char* argv[])
-{
-	if (argc != 2)
-	{
-		Logo();
-
-		printf("usage: rtsort rainbow_table_pathname\n");
-		return 0;
-	}
-	string sPathName = argv[1];
-
-	// Open file
-	FILE* file = fopen(sPathName.c_str(), "r+b");
-	if (file == NULL)
-	{
-		printf("failed to open %s\n", sPathName.c_str());
-		return 0;
-	}
-
-	// Sort
-	unsigned int nFileLen = GetFileLen(file);
-	if (nFileLen % 16 != 0)
-		printf("rainbow table size check fail\n");
-	else
-	{
-		// Available physical memory
-		unsigned int nAvailPhys = GetAvailPhysMemorySize();
-		printf("available physical memory: %u bytes\n", nAvailPhys);
-
-		// QuickSort or ExternalSort
-		if (nAvailPhys >= nFileLen || nFileLen <= ASSUMED_MIN_MEMORY)
-		{
-			int nRainbowChainCount = nFileLen / 16;
-			RainbowChain* pChain = (RainbowChain*)new unsigned char[nFileLen];
-			if (pChain != NULL)
-			{
-				// Load file
-				printf("loading rainbow table...\n");
-				fseek(file, 0, SEEK_SET);
-				if (fread(pChain, 1, nFileLen, file) != nFileLen)
-				{
-					printf("disk read fail\n");
-					goto ABORT;
-				}
-
-				// Sort file
-				printf("sorting rainbow table...\n");
-				QuickSort(pChain, 0, nRainbowChainCount - 1);
-
-				// Write file
-				printf("writing sorted rainbow table...\n");
-				fseek(file, 0, SEEK_SET);
-				fwrite(pChain, 1, nFileLen, file);
-
-				delete[] pChain;
-			}
-			else
-				printf("memory allocation fail\n");
-		}
-		else
-		{
-			// External sort when memory is low
-			ExternalSort(file, sPathName + ".tmp");
-		}
-	}
-ABORT:
-
-	// Close file
-	fclose(file);
-
-	return 0;
 }
+int main(int argc, char** argv) { return mirage::runTool("rtsort",argc,argv,sortTable); }

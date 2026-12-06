@@ -25,6 +25,7 @@
 */
 
 #include "Public.h"
+#include <fstream>
 
 #ifdef _WIN32
 	#pragma warning(disable : 4786)
@@ -151,40 +152,21 @@ bool ReadLinesFromFile(string sPathName, vector<string>& vLine)
 {
 	vLine.clear();
 
-	FILE* file = fopen(sPathName.c_str(), "rb");
-	if (file != NULL)
-	{
-		unsigned int len = GetFileLen(file);
-		char* data = new char[len + 1];
-		fread(data, 1, len, file);
-		data[len] = '\0';
-		string content = data;
-		content += "\n";
-		delete data;
-
-		int i;
-		for (i = 0; i < content.size(); i++)
-		{
-			if (content[i] == '\r')
-				content[i] = '\n';
-		}
-
-		int n;
-		while ((n = content.find("\n", 0)) != -1)
-		{
-			string line = content.substr(0, n);
-			line = TrimString(line);
-			if (line != "")
-				vLine.push_back(line);
-			content = content.substr(n + 1);
-		}
-
-		fclose(file);
+	std::ifstream input(sPathName,std::ios::binary);
+	if (!input) return false;
+	std::string line;
+	auto finish = [&] {
+		auto trimmed = TrimString(line);
+		if (!trimmed.empty()) vLine.push_back(std::move(trimmed));
+		line.clear();
+	};
+	char ch;
+	while (input.get(ch)) {
+		if (ch == '\r' || ch == '\n') finish();
+		else line.push_back(ch);
 	}
-	else
-		return false;
-
-	return true;
+	finish();
+	return input.eof() && !input.bad();
 }
 
 bool SeperateString(string s, string sSeperator, vector<string>& vPart)

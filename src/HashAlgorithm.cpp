@@ -18,7 +18,8 @@
 #include <openssl/sha.h>
 #include <openssl/ripemd.h>
 
-#include "Argon2idProfile.h"
+#include "TableProfile.h"
+#include <stdexcept>
 #include <cstdio>
 #include <cstdlib>
 
@@ -139,8 +140,7 @@ static void HashArgon2idWithProfile(const mirage::Argon2idProfile& profile,
 	const int rc = profile.hash(pPlain, static_cast<size_t>(nPlainLen), pHash);
 
 	if (rc != ARGON2_OK) {
-		std::fprintf(stderr, "Argon2id: %s\n",argon2_error_message(rc));
-		std::abort();
+		throw std::runtime_error(argon2_error_message(rc));
 	}
 }
 
@@ -152,4 +152,9 @@ void HashArgon2id(unsigned char* pPlain, int nPlainLen, unsigned char* pHash)
 void HashArgon2idCampaign(unsigned char* pPlain, int nPlainLen, unsigned char* pHash)
 {
 	HashArgon2idWithProfile(mirage::campaign, pPlain, nPlainLen, pHash);
+}
+
+void HashArgon2idConfigured(unsigned char* plain, int length, unsigned char* hash)
+{
+	HashArgon2idWithProfile(mirage::configuredProfile.value(), plain, length, hash);
 }

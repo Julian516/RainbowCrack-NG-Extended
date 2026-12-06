@@ -32,7 +32,7 @@ void CChainWalkSet::DiscardAll()
 
 	list<ChainWalk>::iterator it;
 	for (it = m_lChainWalk.begin(); it != m_lChainWalk.end(); it++)
-		delete it->pIndexE;
+		delete[] it->pIndexE;
 	m_lChainWalk.clear();
 }
 
@@ -94,7 +94,7 @@ void CChainWalkSet::DiscardWalk(uint64* pIndexE)
 	{
 		if (it->pIndexE == pIndexE)
 		{
-			delete it->pIndexE;
+			delete[] it->pIndexE;
 			m_lChainWalk.erase(it);
 			return;
 		}

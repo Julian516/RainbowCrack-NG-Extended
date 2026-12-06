@@ -9,10 +9,11 @@
 #endif
 
 #include "CrackEngine.h"
+#include <memory>
 
 #include <time.h>
 
-CCrackEngine::CCrackEngine()
+CCrackEngine::CCrackEngine(std::uint64_t memoryLimit) : m_memoryLimit(memoryLimit)
 {
 	ResetStatistics();
 }
@@ -25,6 +26,7 @@ CCrackEngine::~CCrackEngine()
 
 void CCrackEngine::ResetStatistics()
 {
+	m_alarmHashes = m_tableValidationHashes = 0;
 	m_fTotalDiskAccessTime               = 0.0f;
 	m_fTotalCryptanalysisTime            = 0.0f;
 	m_nTotalChainWalkStep                = 0;
@@ -104,9 +106,9 @@ void CCrackEngine::SearchTableChunk(RainbowChain* pChain, int nRainbowChainLen, 
 	printf("searching for %lu hash%s...\n", vHash.size(),
 			vHash.size() > 1 ? "es" : "");
 
-	int nChainWalkStep = 0;
-	int nFalseAlarm = 0;
-	int nChainWalkStepDueToFalseAlarm = 0;
+	std::uint64_t nChainWalkStep = 0;
+	std::uint64_t nFalseAlarm = 0;
+	std::uint64_t nChainWalkStepDueToFalseAlarm = 0;
 
 	int nHashIndex;
 	for (nHashIndex = 0; nHashIndex < vHash.size(); nHashIndex++)
@@ -164,6 +166,7 @@ void CCrackEngine::SearchTableChunk(RainbowChain* pChain, int nRainbowChainLen, 
 				int i;
 				for (i = nMatchingIndexEFrom; i <= nMatchingIndexETo; i++)
 				{
+					m_alarmHashes += nPos + 1;
 					if (CheckAlarm(pChain + i, nPos, TargetHash, hs))
 					{
 						//printf("debug: discarding walk for %s\n", vHash[nHashIndex].c_str());
@@ -224,6 +227,7 @@ bool CCrackEngine::SearchRainbowTable(string sPathName, CHashSet& hs)
 	FILE* file = fopen(sPathName.c_str(), "rb");
 	if (file != NULL)
 	{
+		std::unique_ptr<FILE, decltype(&fclose)> owner(file,fclose);
 		// File length check
 		unsigned int nFileLen = GetFileLen(file);
 		if (nRainbowChainCount <= 0 || nFileLen % 16 != 0 ||
@@ -231,10 +235,10 @@ bool CCrackEngine::SearchRainbowTable(string sPathName, CHashSet& hs)
 			printf("file length mismatch\n");
 		else
 		{
-			static CMemoryPool mp;
+			CMemoryPool mp(m_memoryLimit);
 			unsigned int nAllocatedSize;
 			RainbowChain* pChain = (RainbowChain*)mp.Allocate(nFileLen, nAllocatedSize);
-			if (pChain != NULL)
+			if (pChain != NULL && nAllocatedSize >= sizeof(RainbowChain))
 			{
 				nAllocatedSize = nAllocatedSize / 16 * 16;		// Round to 16-byte boundary
 
@@ -276,6 +280,7 @@ bool CCrackEngine::SearchRainbowTable(string sPathName, CHashSet& hs)
 							cwc.IndexToPlain();
 							cwc.PlainToHash();
 							cwc.HashToIndex(nPos);
+							++m_tableValidationHashes;
 						}
 						if (cwc.GetIndex() != pChain[nIndexToVerify].nIndexE)
 						{
@@ -317,7 +322,7 @@ bool CCrackEngine::SearchRainbowTable(string sPathName, CHashSet& hs)
 				printf("memory allocation fail\n");
 		}
 
-		fclose(file);
+
 	}
 	else
 		printf("can't open file\n");
@@ -363,17 +368,17 @@ float CCrackEngine::GetStatTotalCryptanalysisTime()
 	return m_fTotalCryptanalysisTime;
 }
 
-int CCrackEngine::GetStatTotalChainWalkStep()
+std::uint64_t CCrackEngine::GetStatTotalChainWalkStep()
 {
 	return m_nTotalChainWalkStep;
 }
 
-int CCrackEngine::GetStatTotalFalseAlarm()
+std::uint64_t CCrackEngine::GetStatTotalFalseAlarm()
 {
 	return m_nTotalFalseAlarm;
 }
 
-int CCrackEngine::GetStatTotalChainWalkStepDueToFalseAlarm()
+std::uint64_t CCrackEngine::GetStatTotalChainWalkStepDueToFalseAlarm()
 {
 	return m_nTotalChainWalkStepDueToFalseAlarm;
 }

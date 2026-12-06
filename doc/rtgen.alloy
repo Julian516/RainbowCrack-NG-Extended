@@ -1,29 +1,29 @@
-// On the single Alloy instance with access to the shared MIRAGE results tree.
-prometheus.exporter.unix "mirage_rtgen" {
+// On the single Alloy instance with access to the shared results directory.
+prometheus.exporter.unix "rcng_rtgen" {
   set_collectors = ["textfile"]
   textfile {
     directory = "/srv/cluster/results/metrics-active"
   }
 }
 
-prometheus.scrape "mirage_rtgen" {
-  targets         = prometheus.exporter.unix.mirage_rtgen.targets
-  job_name        = "mirage-rtgen"
+prometheus.scrape "rcng_rtgen" {
+  targets         = prometheus.exporter.unix.rcng_rtgen.targets
+  job_name        = "rtgen"
   scrape_interval = "5s"
   scrape_timeout  = "4s"
-  forward_to      = [prometheus.relabel.mirage_rtgen.receiver]
+  forward_to      = [prometheus.relabel.rcng_rtgen.receiver]
 }
 
-prometheus.relabel "mirage_rtgen" {
-  forward_to = [prometheus.remote_write.mirage_rtgen.receiver]
+prometheus.relabel "rcng_rtgen" {
+  forward_to = [prometheus.remote_write.rcng_rtgen.receiver]
   rule {
-    source_labels = ["__name__"]
-    regex         = "mirage_.*|node_textfile_scrape_error|up"
+    source_labels = ["__name__", "algorithm"]
+    regex         = ".+;.+|node_textfile_scrape_error;|up;"
     action        = "keep"
   }
 }
 
-prometheus.remote_write "mirage_rtgen" {
+prometheus.remote_write "rcng_rtgen" {
   endpoint {
     url = "http://127.0.0.1:8428/api/v1/write"
   }

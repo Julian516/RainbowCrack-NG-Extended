@@ -9,6 +9,7 @@
 #endif
 
 #include "ChainWalkContext.h"
+#include <charconv>
 #include "Telemetry.h"
 
 #include <cstring>
@@ -169,7 +170,9 @@ bool CChainWalkContext::SetPlainCharset(string sCharsetName, int nPlainLenMin, i
 	int i;
 	for (i = 1; i <= m_nPlainLenMax; i++)
 	{
+		if (!m_nPlainCharsetLen || nTemp > UINT64_MAX/m_nPlainCharsetLen) return false;
 		nTemp *= m_nPlainCharsetLen;
+		if (i >= m_nPlainLenMin && m_nPlainSpaceUpToX[i-1] > UINT64_MAX-nTemp) return false;
 		if (i < m_nPlainLenMin)
 			m_nPlainSpaceUpToX[i] = 0;
 		else
@@ -187,7 +190,7 @@ bool CChainWalkContext::SetRainbowTableIndex(int nRainbowTableIndex)
 	if (nRainbowTableIndex < 0)
 		return false;
 	m_nRainbowTableIndex = nRainbowTableIndex;
-	m_nReduceOffset = 65536 * nRainbowTableIndex;
+	m_nReduceOffset = std::uint64_t(65536) * nRainbowTableIndex;
 
 	return true;
 }
@@ -224,10 +227,14 @@ bool CChainWalkContext::SetupWithPathName(string sPathName, int& nRainbowChainLe
 	}
 
 	string sHashRoutineName   = vPart[0];
-	int nRainbowTableIndex    = atoi(vPart[2].c_str());
-
-	nRainbowChainLen          = atoi(vPart[3].c_str());
-	nRainbowChainCount        = atoi(vPart[4].c_str());
+	auto parse = [](const string& text, int& value) {
+		const char* end = text.data()+text.size();
+		const auto result = std::from_chars(text.data(),end,value);
+		return result.ec == std::errc{} && result.ptr == end && value >= 0;
+	};
+	int nRainbowTableIndex;
+	if (!parse(vPart[2],nRainbowTableIndex) || !parse(vPart[3],nRainbowChainLen) ||
+	    !nRainbowChainLen || !parse(vPart[4],nRainbowChainCount) || !nRainbowChainCount) return false;
 
 	// Parse charset definition
 	string sCharsetDefinition = vPart[1];
@@ -250,8 +257,7 @@ bool CChainWalkContext::SetupWithPathName(string sPathName, int& nRainbowChainLe
 		else
 		{
 			sCharsetName = vCharsetDefinitionPart[0];
-			nPlainLenMin = atoi(vCharsetDefinitionPart[1].c_str());
-			nPlainLenMax = atoi(vCharsetDefinitionPart[2].c_str());
+			if (!parse(vCharsetDefinitionPart[1],nPlainLenMin) || !parse(vCharsetDefinitionPart[2],nPlainLenMax)) return false;
 		}
 	}
 

@@ -14,7 +14,9 @@
 	#include <unistd.h>
 #endif
 #include "CoverageBitmap.h"
-#include "Argon2idProfile.h"
+#include "TableProfile.h"
+#include "Workers.h"
+#include "FileIntegrity.h"
 #include "Telemetry.h"
 
 #include <cstring>
@@ -42,11 +44,19 @@ std::atomic<int> stopSignal{0};
 static_assert(std::atomic<int>::is_always_lock_free, "signal handler needs a lock-free flag");
 void requestStop(int signal) { stopSignal.store(signal, std::memory_order_relaxed); }
 
+int integerArgument(const char* text) {
+	int value;
+	const char* end = text+std::strlen(text);
+	auto parsed = std::from_chars(text,end,value);
+	if (parsed.ec != std::errc{} || parsed.ptr != end || value < 0)
+		throw std::invalid_argument(std::string("invalid nonnegative integer: ")+text);
+	return value;
+}
 bool safeMetricsPath(const std::string& path, const std::string& table) {
 	namespace fs = std::filesystem;
 	auto output = fs::weakly_canonical(fs::absolute(path));
 	if (fs::exists(output) && !fs::is_regular_file(output)) return false;
-	for (const std::string& name : {table, table + ".coverage.bin", table + ".hashed-coverage.bin", std::string("charset.txt")}) {
+	for (const std::string& name : {table, table + ".coverage.bin", table + ".hashed-coverage.bin", table + ".argon2", table + ".integrity", table + ".lock", std::string("charset.txt")}) {
 		auto reserved = fs::weakly_canonical(fs::absolute(name));
 #ifdef _WIN32
 		if (CompareStringOrdinal(output.c_str(), -1, reserved.c_str(), -1, TRUE) == CSTR_EQUAL) return false;
@@ -85,6 +95,7 @@ void Usage()
 	printf("file_title_suffix:    the string appended to the file title\n");
 	printf("                      add your comment of the generated rainbow table here\n");
 	printf("-bench [repetitions]: time hashes and chain steps (default 25 per phase for Argon2id)\n");
+	printf("resource options: --metrics-json PATH --memory-limit MiB --argon2-m KiB --argon2-t passes --argon2-p lanes\n");
 	printf("generation options: --threads N --start-chain N --coverage\n");
 	printf("  --metrics-file PATH   publish native Prometheus snapshots (default off)\n");
 	printf("  --metrics-interval N  seconds between snapshots (default 5)\n");
@@ -152,6 +163,7 @@ static uint64_t deterministicStart(
 	uint64_t seed,
 	uint64_t space
 ) {
+	if (space == 1 && chainId == 0) return 0;
 	if (space == 0 || chainId >= space)
 		throw std::out_of_range("Invalid chain index");
 
@@ -170,13 +182,18 @@ static uint64_t deterministicStart(
 
 
 
-int main(int argc, char* argv[])
+static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 {
+	report.protect("charset.txt");
+	auto profile = argc > 1 ? mirage::generationProfile(argv[1], report) : std::nullopt;
+	if (profile) {
+		mirage::describeProfile(report,*profile);
+		if (std::string(argv[1]) == mirage::customRoutine) mirage::configuredProfile = profile;
+	}
+	if (argc > 1) report.parameters["algorithm"] = argv[1];
 	if (argc >= 7 && strcmp(argv[6], "-bench") == 0)
 	{
-		const bool isArgon2id = strcmp(argv[1], "argon2idm4t2p1") == 0 ||
-		                        strcmp(argv[1], mirage::campaignRoutine) == 0;
-		int repetitions = isArgon2id ? 25 : 2500000;
+		int repetitions = profile ? 25 : 2500000;
 		if (argc > 8)
 		{
 			Usage();
@@ -192,7 +209,16 @@ int main(int argc, char* argv[])
 				return 1;
 			}
 		}
-		return Bench(argv[1], argv[2], atoi(argv[3]), atoi(argv[4]), atoi(argv[5]), repetitions) ? 0 : 1;
+		if (report.threads != 1) throw std::invalid_argument("-bench uses one thread");
+		if (profile) report.requireMemory(std::uint64_t(profile->memoryKiB) * 1024);
+		report.parameters["benchmark_repetitions"] = std::to_string(repetitions);
+		bool ok = Bench(argv[1], argv[2], integerArgument(argv[3]), integerArgument(argv[4]), integerArgument(argv[5]), repetitions);
+		if (ok) {
+			report.workUnit = "hashes";
+			report.workCount = report.counters["hashes"] = 2ULL * repetitions;
+			report.counters["reductions"] = repetitions;
+		}
+		return ok ? 0 : 1;
 	}
 
 	// Validate mandatory arguments
@@ -203,7 +229,7 @@ int main(int argc, char* argv[])
 	}
 
 	// Optional arguments
-	int threadCount = 1;
+	const int threadCount = report.threads;
 	uint64_t startChain = 0;
 
 	bool startChainProvided = false;
@@ -236,27 +262,6 @@ int main(int argc, char* argv[])
 			}
 		}
 		else if (option == "--metrics-per-thread") metrics.perThread = true;
-		else if (option == "--threads")
-		{
-			if (i + 1 >= argc)
-			{
-				fprintf(stderr, "Missing value for --threads\n");
-				return 1;
-			}
-
-			errno = 0;
-			char* end = nullptr;
-			long value = strtol(argv[++i], &end, 10);
-
-			if (errno || end == argv[i] || *end != '\0'
-				|| value < 1 || value > 64)
-			{
-				fprintf(stderr, "Invalid thread count\n");
-				return 1;
-			}
-
-			threadCount = static_cast<int>(value);
-		}
 		else if (option == "--start-chain")
 		{
 			if (i + 1 >= argc)
@@ -296,20 +301,28 @@ int main(int argc, char* argv[])
 
 	string sHashRoutineName  = argv[1];
 	string sCharsetName      = argv[2];
-	int nPlainLenMin         = atoi(argv[3]);
-	int nPlainLenMax         = atoi(argv[4]);
-	int nRainbowTableIndex   = atoi(argv[5]);
+	int nPlainLenMin         = integerArgument(argv[3]);
+	int nPlainLenMax         = integerArgument(argv[4]);
+	int nRainbowTableIndex   = integerArgument(argv[5]);
 
-	int nRainbowChainLen     = atoi(argv[6]);
-	int nRainbowChainCount   = atoi(argv[7]);
+	int nRainbowChainLen     = integerArgument(argv[6]);
+	int nRainbowChainCount   = integerArgument(argv[7]);
 	string sFileTitleSuffix  = argv[8];
 
+	report.parameters["charset"] = sCharsetName;
+	report.parameters["plain_length_min"] = std::to_string(nPlainLenMin);
+	report.parameters["plain_length_max"] = std::to_string(nPlainLenMax);
+	report.parameters["table_index"] = std::to_string(nRainbowTableIndex);
+	report.parameters["start_chain"] = std::to_string(startChain);
+	report.parameters["coverage"] = coverageEnabled ? "true" : "false";
+	report.parameters["chain_length"] = std::to_string(nRainbowChainLen);
+	report.parameters["chains_target"] = std::to_string(nRainbowChainCount);
 	// nRainbowChainCount check
 	if (nRainbowChainCount >= 134217728)
 	{
 		printf("this will generate a table larger than 2GB, which is not supported\n");
 		printf("please use a smaller rainbow_chain_count(less than 134217728)\n");
-		return 0;
+		return 1;
 	}
 
 	// Setup CChainWalkContext
@@ -319,11 +332,11 @@ int main(int argc, char* argv[])
 		return 1;
 	}
 	if (!CChainWalkContext::SetPlainCharset(sCharsetName, nPlainLenMin, nPlainLenMax))
-		return 0;
+		return 1;
 	if (!CChainWalkContext::SetRainbowTableIndex(nRainbowTableIndex))
 	{
 		printf("invalid rainbow table index %d\n", nRainbowTableIndex);
-		return 0;
+		return 1;
 	}
 	CChainWalkContext::Dump();
 
@@ -380,6 +393,20 @@ int main(int argc, char* argv[])
 		strcpy(szFileName, name.c_str());
 	}
 
+	report.protect(szFileName);
+	report.protect(std::string(szFileName) + ".integrity");
+	if (report.resume && !std::filesystem::exists(szFileName)) throw std::runtime_error("no table to resume");
+	report.protect(std::string(szFileName) + ".coverage.bin");
+	report.protect(std::string(szFileName) + ".hashed-coverage.bin");
+	report.protect(std::string(szFileName) + ".argon2");
+	report.protect(metrics.file);
+	report.protect(std::string(szFileName)+".lock");
+	mirage::FileLock tableLock(std::string(szFileName)+".lock");
+	if (profile) {
+		if (mirage::samePath(metrics.file,std::string(szFileName) + ".argon2"))
+			throw std::invalid_argument("Prometheus path conflicts with profile metadata");
+		mirage::recordProfile(szFileName,sHashRoutineName,*profile);
+	}
 	// Open file
 	FILE* file = fopen(szFileName, "r+b");
 	if (!file && errno == ENOENT) file = fopen(szFileName, "w+bx");
@@ -389,25 +416,39 @@ int main(int argc, char* argv[])
 		return 1;
 	}
 
+	std::unique_ptr<FILE, decltype(&fclose)> tableOwner(file,fclose);
 	// Each writer call below commits a batch of whole records directly to the file.
-	long bytes;
-	if (setvbuf(file, nullptr, _IONBF, 0) != 0 || fseek(file, 0, SEEK_END) != 0 ||
-	    (bytes = ftell(file)) < 0 || bytes > static_cast<long>(nRainbowChainCount) * 16) {
+	#ifdef _WIN32
+	auto seekTable = _fseeki64;
+	auto tellTable = _ftelli64;
+#else
+	auto seekTable = fseeko;
+	auto tellTable = ftello;
+#endif
+	std::int64_t bytes;
+	if (setvbuf(file, nullptr, _IONBF, 0) != 0 || seekTable(file, 0, SEEK_END) != 0 ||
+	    (bytes = tellTable(file)) < 0 || bytes > std::int64_t(nRainbowChainCount) * 16) {
 		fprintf(stderr, "Cannot resume table with invalid size: %s\n", szFileName);
-		fclose(file);
+		tableOwner.reset();
 		return 1;
 	}
+	if (bytes == std::int64_t(nRainbowChainCount)*16) mirage::verifySeal(szFileName);
 	const int existing = static_cast<int>(bytes / 16);
+	report.workUnit = "hashes";
+	report.counters = {{"chains_resumed",static_cast<uint64_t>(existing)},{"chains_started",0},{"chains_completed",0},
+	                   {"chains_written",0},{"hashes",0},{"reductions",0}};
 	std::unique_ptr<mirage::Telemetry> telemetry;
+	{
+		std::signal(SIGINT,requestStop);
+		std::signal(SIGTERM,requestStop);
+#ifdef SIGBREAK
+		std::signal(SIGBREAK,requestStop);
+#endif
+	}
 	if (!metrics.file.empty()) {
 		try {
 			if (!safeMetricsPath(metrics.file, szFileName))
 				throw std::invalid_argument("metrics path conflicts with a generation file");
-			std::signal(SIGINT, requestStop);
-			std::signal(SIGTERM, requestStop);
-#ifdef SIGBREAK
-			std::signal(SIGBREAK, requestStop);
-#endif
 			telemetry = std::make_unique<mirage::Telemetry>(metrics, sHashRoutineName, threadCount,
 			                                                nRainbowChainLen, nRainbowChainCount, existing);
 		} catch (const std::exception& e) {
@@ -416,28 +457,44 @@ int main(int argc, char* argv[])
 	}
 
 	// Coverage must start from an empty rainbow table
-	if (coverageEnabled && existing > 0)
+	if (coverageEnabled && existing > 0 && !report.resume)
 	{
 		fprintf(stderr,
 			"Error: --coverage requires an empty table.\n"
 			"Use a new file suffix to start a fresh generation.\n");
 
-		fclose(file);
+		tableOwner.reset();
 		return 1;
 	}
 
-	if (existing == nRainbowChainCount)
+	auto saveCoverage = [&](std::uint64_t visits, std::uint64_t unique, std::uint64_t uniqueHashed) {
+		const auto revisits = visits-unique;
+		report.counters["positions_visited"] = visits;
+		report.counters["unique_visited"] = unique;
+		report.counters["unique_hashed"] = uniqueHashed;
+		report.counters["revisits"] = revisits;
+		report.measurements["visited_fraction"] = double(unique)/space;
+		report.measurements["hashed_fraction"] = double(uniqueHashed)/space;
+	};
+	bool rebuildCoverage = coverageEnabled && report.resume &&
+		(!std::filesystem::exists(std::string(szFileName)+".integrity") ||
+		 !std::filesystem::exists(std::string(szFileName)+".hashed-coverage.bin"));
+	if (existing == nRainbowChainCount && !rebuildCoverage)
 	{
+		mirage::verifyRecords(szFileName,false,space);
+		mirage::BitmapCounts counts;
+		mirage::verifyBitmaps(szFileName,space,coverageEnabled ? &counts : nullptr);
+		if (coverageEnabled) saveCoverage(std::uint64_t(nRainbowChainLen)*nRainbowChainCount,counts.visited,counts.hashed);
 		printf("precomputation of this rainbow table already finished\n");
-		fclose(file);
+		tableOwner.reset();
 		if (telemetry) telemetry->success();
 		return 0;
 	}
 	if (existing > 0)
 		printf("continuing from interrupted precomputation...\n");
-	if (fseek(file, existing * 16L, SEEK_SET) != 0) {
+	if (seekTable(file,std::int64_t(existing)*16,SEEK_SET) != 0) {
 		perror(szFileName);
-		fclose(file);
+		tableOwner.reset();
 		return 1;
 	}
 
@@ -451,6 +508,13 @@ int main(int argc, char* argv[])
 
 	constexpr int BATCH_SIZE = 1024;
 
+	const auto bitmapBytes = space / 8 + (space % 8 != 0);
+	if (coverageEnabled && bitmapBytes > SIZE_MAX) throw std::length_error("coverage exceeds addressable size");
+	if (coverageEnabled && report.memoryLimit && bitmapBytes > report.memoryLimit / (2ULL * (threadCount + 1)))
+		throw std::runtime_error("coverage exceeds --memory-limit");
+	if (profile) report.requireMemory(std::uint64_t(profile->memoryKiB) * 1024 * std::min(threadCount,nRainbowChainCount-existing));
+	std::unique_ptr<mirage::WorkerCounters[]> jsonWorkers;
+	if (!telemetry && !report.jsonPath.empty()) jsonWorkers.reset(new mirage::WorkerCounters[threadCount]);
 	// One coverage bitmap per thread to avoid concurrent writes
 	std::vector<std::unique_ptr<CoverageBitmap>> coverageMasks;
 	std::vector<std::unique_ptr<CoverageBitmap>> hashedMasks;
@@ -467,6 +531,34 @@ int main(int argc, char* argv[])
 				std::make_unique<CoverageBitmap>(space)
 			);
 		}
+	}
+
+	// The checkpoint is the ordered prefix of complete legacy records. Validate the
+	// deterministic start and endpoint before extending it or accepting its coverage.
+	if (existing) {
+		if (fseek(file,0,SEEK_SET)) throw std::runtime_error("cannot read checkpoint");
+		CChainWalkContext check;
+		for (int i = 0; i < existing; ++i) {
+			ChainRecord record{};
+			if (fread(&record,sizeof(record),1,file) != 1 ||
+			    record.start != deterministicStart(startChain+i,20261118ULL,space))
+				throw std::runtime_error("invalid start in generation checkpoint");
+			check.SetIndex(record.start);
+			for (int pos = 0; pos < nRainbowChainLen-1; ++pos) {
+				if (int sig = stopSignal.load(std::memory_order_relaxed)) return 128+sig;
+				if (coverageEnabled) {
+					coverageMasks[0]->mark(check.GetIndex());
+					hashedMasks[0]->mark(check.GetIndex());
+				}
+				check.IndexToPlain();
+				check.PlainToHash();
+				check.HashToIndex(pos);
+			}
+			if (check.GetIndex() != record.end) throw std::runtime_error("invalid endpoint in generation checkpoint");
+			if (coverageEnabled) coverageMasks[0]->mark(record.end);
+			report.counters["resume_validation_hashes"] += nRainbowChainLen-1;
+		}
+		if (seekTable(file,std::int64_t(existing)*16,SEEK_SET)) throw std::runtime_error("cannot seek to checkpoint");
 	}
 
 	printf("generating with %d threads...\n", threadCount);
@@ -486,7 +578,7 @@ int main(int argc, char* argv[])
 		std::atomic<int> next{ 0 };
 
 		auto worker = [&](int tid){
-			auto* counters = telemetry ? telemetry->worker(tid) : nullptr;
+			auto* counters = telemetry ? telemetry->worker(tid) : jsonWorkers ? &jsonWorkers[tid] : nullptr;
 			CChainWalkContext cwc(counters);
 
 			while (true) {
@@ -538,33 +630,36 @@ int main(int argc, char* argv[])
 			}
 			};
 
-		std::vector<std::thread> threads;
-		threads.reserve(threadCount);
-
-		try {
-			for (int t = 0; t < threadCount; ++t)
-				threads.emplace_back(worker,t);
-		} catch (const std::system_error& e) {
-			fprintf(stderr, "Cannot start worker: %s\n", e.what());
-			for (auto& t : threads) t.join();
-			fclose(file);
-			return 1;
+		std::exception_ptr failure;
+		try { mirage::runWorkers(threadCount,worker); }
+		catch (...) { failure = std::current_exception(); }
+		if (!report.jsonPath.empty()) {
+			uint64_t hashes = 0, reductions = 0, started = 0, finished = 0;
+			for (int t = 0; t < threadCount; ++t) {
+				auto* w = telemetry ? telemetry->worker(t) : &jsonWorkers[t];
+				hashes += w->hashes.read();
+				reductions += w->reductions.read();
+				started += w->started.read();
+				finished += w->completed.read();
+			}
+			report.workCount = report.counters["hashes"] = hashes;
+			report.counters["reductions"] = reductions;
+			report.counters["chains_started"] = started;
+			report.counters["chains_completed"] = finished;
 		}
-
-		for (auto& t : threads)
-			t.join();
-
+		if (failure) std::rethrow_exception(failure);
 		// Resumption uses a contiguous prefix. Finished slots after a hole must be recomputed.
 		const size_t prefix = std::find(ready.begin(), ready.end(), 0) - ready.begin();
 		const size_t committed = fwrite(records.data(), sizeof(ChainRecord), prefix, file);
+		report.counters["chains_written"] += committed;
 		if (telemetry) telemetry->wrote(static_cast<unsigned>(committed));
 		if (committed != prefix || ferror(file)) {
 			perror("table write");
-			fclose(file);
+			tableOwner.reset();
 			return 1;
 		}
 		if (int sig = stopSignal.load(std::memory_order_relaxed)) {
-			fclose(file);
+			tableOwner.reset();
 			return 128 + sig;
 		}
 
@@ -610,7 +705,7 @@ int main(int argc, char* argv[])
 
                 if (uniqueHashed > unique) {
                     fprintf(stderr, "Invalid hashed coverage count\n");
-                    fclose(file);
+                    tableOwner.reset();
                     return 1;
                 }
 
@@ -620,6 +715,7 @@ int main(int argc, char* argv[])
 			static_cast<uint64_t>(nRainbowChainLen);
 
 		const uint64_t revisits = visits - unique;
+		saveCoverage(visits,unique,uniqueHashed);
 
 		// Save the bitmap alongside the rainbow table
 		const std::string coveragePath =
@@ -628,7 +724,7 @@ int main(int argc, char* argv[])
 		if (!globalCoverage.save(coveragePath))
 		{
 			fprintf(stderr, "Failed to save coverage bitmap\n");
-			fclose(file);
+			tableOwner.reset();
 			return 1;
 		}
 
@@ -639,7 +735,7 @@ int main(int argc, char* argv[])
 
                 if (!globalHashed.save(hashedPath)) {
                     fprintf(stderr, "Failed to save hashed coverage bitmap\n");
-                    fclose(file);
+                    tableOwner.reset();
                     return 1;
                 }
 
@@ -665,8 +761,12 @@ int main(int argc, char* argv[])
 	}
 
 	// Close
-	if (fclose(file) != 0) { perror("table close"); return 1; }
+	if (fclose(tableOwner.release()) != 0) { perror("table close"); return 1; }
 	if (int sig = stopSignal.load(std::memory_order_relaxed)) return 128 + sig;
+	mirage::verifyBitmaps(szFileName,space);
+	mirage::sealTable(szFileName);
 	if (telemetry) telemetry->success();
 	return 0;
 }
+
+int main(int argc, char** argv) { return mirage::runTool("rtgen",argc,argv,generate); }

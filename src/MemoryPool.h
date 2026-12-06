@@ -7,10 +7,12 @@
 #ifndef _MEMORYPOOL_H
 #define _MEMORYPOOL_H
 
+#include <cstdint>
+
 class CMemoryPool
 {
 public:
-	CMemoryPool();
+	explicit CMemoryPool(std::uint64_t limit = 0);
 	virtual ~CMemoryPool();
 
 private:

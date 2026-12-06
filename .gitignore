@@ -1,9 +1,41 @@
+# Native build outputs
 .vs/
 *.o
-*.rt
-*.rtc
+/src/*.d
+/src/*.obj
+/src/*.exe
+/src/*.pdb
+/src/*.ilk
+/src/*.exp
+/src/*.lib
 /src/rtgen
 /src/rcrack
 /src/rtdump
 /src/rtsort
 /src/argon2bench
+/src/runtime-tests
+
+# Generated tables, coverage maps and sort checkpoints
+*.rt
+*.rtc
+*.rt.coverage.bin
+*.rt.hashed-coverage.bin
+*.rt.argon2
+*.rt.integrity
+*.rt.lock
+*.rt.rtsort-state/
+*.rt.sort.*/
+
+# Local benchmark and campaign results
+/*.csv
+/src/*.csv
+/campaigns/**/*.csv
+*.csv.state
+metrics.prom
+generation.json
+sort.json
+lookup.json
+*.tmp.[0-9]*.[0-9]*
+
+# Local Git transfer bundles
+*.bundle

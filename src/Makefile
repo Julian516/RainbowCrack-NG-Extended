@@ -1,34 +1,28 @@
-OBJS = Public.o ChainWalkContext.o ChainWalkSet.o CrackEngine.o HashAlgorithm.o HashSet.o HashRoutine.o MemoryPool.o RainbowCrack.o RainbowTableDump.o RainbowTableGenerate.o RainbowTableSort.o
+CXXFLAGS += -std=c++17 -O3 -pthread
+CPPFLAGS += -I/usr/local/include
+LDFLAGS += -L/usr/local/lib
+LDLIBS += -lcrypto -largon2 -pthread
+
+ENGINE = Public.o ChainWalkContext.o HashAlgorithm.o HashRoutine.o
+RUNTIME = FileIntegrity.o RunMetrics.o TableProfile.o
+SEARCH = CrackEngine.o HashSet.o MemoryPool.o ChainWalkSet.o
 
 all: rtgen rtdump rtsort rcrack argon2bench
 
-# Build hacks for DragonFlyBSD (run "pkg install openssl" first)
-LDFLAGS += -L/usr/local/lib
+%.o: %.cpp
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
-ChainWalkContext.o: ChainWalkContext.cpp ChainWalkContext.h Telemetry.h
-	$(CXX) -c ChainWalkContext.cpp -I/usr/local/include -O3 -o ChainWalkContext.o
+rtgen: RainbowTableGenerate.o Telemetry.o $(ENGINE) $(RUNTIME)
+	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
-HashAlgorithm.o: HashAlgorithm.cpp HashAlgorithm.h Argon2idProfile.h
-	$(CXX) -c HashAlgorithm.cpp -I/usr/local/include -O3 -o HashAlgorithm.o
+rtdump: RainbowTableDump.o $(ENGINE)
+	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
-HashRoutine.o: HashRoutine.cpp HashAlgorithm.h Argon2idProfile.h
-RainbowTableGenerate.o: RainbowTableGenerate.cpp Argon2idProfile.h ChainWalkContext.h Telemetry.h
-Telemetry.o: Telemetry.cpp Telemetry.h
-RainbowTableGenerate.o Telemetry.o: CXXFLAGS += -std=c++17 -O3 -pthread
-RainbowTableDump.o CrackEngine.o RainbowCrack.o: ChainWalkContext.h
-CrackEngine.o: CrackEngine.cpp CrackEngine.h
+rtsort: RainbowTableSort.o $(ENGINE) $(RUNTIME)
+	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
-RainbowCrack.o: RainbowCrack.cpp CrackEngine.h Argon2idProfile.h
-	$(CXX) -c RainbowCrack.cpp -I/usr/local/include -O3 -o RainbowCrack.o
-
-rtgen: $(OBJS) Telemetry.o
-	$(CXX) -O3 -pthread $(LDFLAGS) Public.o ChainWalkContext.o HashAlgorithm.o HashRoutine.o RainbowTableGenerate.o Telemetry.o -lssl -lcrypto -largon2 -o rtgen
-
-rtdump: $(OBJS)
-	$(CXX) $(LDFLAGS) Public.o ChainWalkContext.o HashAlgorithm.o HashRoutine.o RainbowTableDump.o -lssl -lcrypto -largon2 -o rtdump
-
-rtsort: $(OBJS)
-	$(CXX) $(LDFLAGS) Public.o RainbowTableSort.o -o rtsort
+rcrack: RainbowCrack.o Corpus.o $(ENGINE) $(RUNTIME) $(SEARCH)
+	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 argon2bench: Argon2idBench.cpp Argon2idProfile.h
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -O3 -I/usr/local/include $(LDFLAGS) Argon2idBench.cpp -largon2 -o $@
@@ -39,12 +33,20 @@ check-argon2id: argon2bench rtgen rtdump rtsort rcrack
 	./rtgen argon2idm4t2p1 numeric 1 4 0 -bench 2
 	python3 ../tests/check_argon2id.py
 
-rcrack: $(OBJS)
-	$(CXX) $(LDFLAGS) Public.o ChainWalkContext.o HashAlgorithm.o HashRoutine.o HashSet.o MemoryPool.o ChainWalkSet.o CrackEngine.o RainbowCrack.o -lssl -lcrypto -largon2 -o rcrack
+RuntimeTests.o: ../tests/RuntimeTests.cpp
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I. -MMD -MP -c $< -o $@
 
-clean:
-	rm -f $(OBJS) Telemetry.o rtgen rtdump rtsort rcrack argon2bench
+runtime-tests: RuntimeTests.o FileIntegrity.o Public.o
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $^ -lcrypto -o $@
 
-.PHONY: check-telemetry
+.PHONY: check-runtime check-telemetry clean
+check-runtime: all runtime-tests
+	./runtime-tests .
+
 check-telemetry: rtgen
 	python3 ../tests/check_telemetry.py
+
+clean:
+	rm -f $(ENGINE) $(RUNTIME) $(SEARCH) Corpus.o RuntimeTests.o Rainbow*.o Telemetry.o *.d rtgen rtdump rtsort rcrack argon2bench runtime-tests
+
+-include $(wildcard *.d)

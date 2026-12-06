@@ -7,6 +7,7 @@
 #ifndef _CRACKENGINE_H
 #define _CRACKENGINE_H
 
+#include <cstdint>
 #include "Public.h"
 #include "HashSet.h"
 #include "ChainWalkContext.h"
@@ -16,18 +17,20 @@
 class CCrackEngine
 {
 public:
-	CCrackEngine();
+	explicit CCrackEngine(std::uint64_t memoryLimit = 0);
 	virtual ~CCrackEngine();
 
 private:
 	CChainWalkSet m_cws;
 
+	std::uint64_t m_alarmHashes = 0, m_tableValidationHashes = 0;
+	std::uint64_t m_memoryLimit;
 	// Statistics
 	float m_fTotalDiskAccessTime;
 	float m_fTotalCryptanalysisTime;
-	int m_nTotalChainWalkStep;
-	int m_nTotalFalseAlarm;
-	int m_nTotalChainWalkStepDueToFalseAlarm;
+	std::uint64_t m_nTotalChainWalkStep;
+	std::uint64_t m_nTotalFalseAlarm;
+	std::uint64_t m_nTotalChainWalkStepDueToFalseAlarm;
 
 private:
 	void ResetStatistics();
@@ -42,12 +45,14 @@ private:
 	bool SearchRainbowTable(string sPathName, CHashSet& hs);
 
 public:
+	std::uint64_t alarmHashes() const { return m_alarmHashes; }
+	std::uint64_t tableValidationHashes() const { return m_tableValidationHashes; }
 	bool Run(vector<string> vPathName, CHashSet& hs);
 	float GetStatTotalDiskAccessTime();
 	float GetStatTotalCryptanalysisTime();
-	int   GetStatTotalChainWalkStep();
-	int   GetStatTotalFalseAlarm();
-	int   GetStatTotalChainWalkStepDueToFalseAlarm();
+	std::uint64_t GetStatTotalChainWalkStep();
+	std::uint64_t GetStatTotalFalseAlarm();
+	std::uint64_t GetStatTotalChainWalkStepDueToFalseAlarm();
 };
 
 #endif

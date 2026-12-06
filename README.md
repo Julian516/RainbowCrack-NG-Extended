@@ -13,7 +13,7 @@ An independent extension of [RainbowCrack-NG](https://github.com/inAudible-NG/Ra
 </div>
 
 > [!IMPORTANT]
-> Experimental software for research, education, and authorized security assessment. The Argon2id implementation currently uses fixed, source-defined parameters and a fixed test salt. It is **not** an example of secure password-storage configuration.
+> Experimental software for research, education, and authorized security assessment. The Argon2id implementation uses a fixed test salt for reproducible synthetic reference tables.
 
 ## Overview
 
@@ -30,22 +30,22 @@ The reduction function maps a digest back into the selected plaintext space; it 
 | Component | Status | Details |
 | --- | --- | --- |
 | SHA-256 | Implemented, tested | OpenSSL; 32-byte digest |
-| Argon2id | Two fixed MIRAGE profiles | `argon2idm4t2p1` (4 MiB, 2 passes) and `argon2idm256t6p1` (256 MiB, 6 passes), both p=1 with a 32-byte digest |
+| Argon2id | Named and custom profiles | `argon2idm4t2p1` (4 MiB, 2 passes) and `argon2idm256t6p1` (256 MiB, 6 passes), both p=1 with a 32-byte digest |
 | Argon2id timing campaigns | Implemented | `argon2bench`: repeated hash timings at 4 MiB / 2 passes and 256 MiB / 6 passes |
 | Legacy hash routines | Inherited | Including SHA-1 and MD5 |
 | Rainbow chain generation | Working | Position-dependent reductions |
 | Table sorting and lookup | Working | `rtsort`, `rcrack` |
 | Multithreaded generation | Experimental | `--threads N` (1–64); tested with 1, 2, 4 threads |
 | Deterministic starting indices | Experimental | Fixed-seed permutation; unique within one table when count ≤ plaintext space |
-| Configurable Argon2id costs and salt | Not yet implemented | Source-defined test configuration |
-| Configurable generation seed and chain ranges | Not yet implemented | Planned |
+| Configurable Argon2id costs | Implemented | Custom memory (KiB), passes and lanes, with a versioned per-table metadata file |
+| Generation ranges | Implemented | Select the first chain with `--start-chain`. The seed is fixed. |
 | Compact table format | Not yet implemented | Uses legacy `.rt` files |
 
 Unique starting indices do not prevent internal revisits or chain merges. Equal endpoints are **not** evidence of cryptographic hash collisions.
 
 ## Installation
 
-Tested on Debian 13 and in a Linux environment under WSL.
+Linux build with a C++17 compiler, OpenSSL and libargon2 development headers.
 
 ```bash
 sudo apt update
@@ -91,9 +91,18 @@ The sample is the SHA-256 digest of `1234`. A lookup may return `<notfound>` if 
 ./rtsort 'argon2idm4t2p1_numeric#1-4_0_10x10_demoargon.rt'
 ```
 
-Table filenames identify the profile as `argon2idm4t2p1` or `argon2idm256t6p1`. Both use the fixed 16-byte project salt `MIRAGE-TEST-0001`. The two profiles produce distinct tables.
+The named profiles retain their historical algorithms and fixed 16-byte test salt. For an explicit configuration, use `argon2id` and supply all three costs. The raw digest is 32 bytes. The `.rt.argon2` sidecar records the algorithm, version, salt and costs. Lookup checks any supplied costs against this file. Historical tables for named profiles can still be read without sidecars.
 
-For the 256 MiB campaign, pass the sorted MIRAGE tables to `rcrack` with `--test-plains FILE`. Supply the original synthetic corpus, one distinct plaintext per line. The evaluator derives each target with the 256 MiB profile and compares the bytes it recovers with the corresponding reference plaintext. The output times corpus preparation and table lookup separately. Its final `verified recovery` line gives the numerator, denominator and percentage, including uncovered controls in the denominator.
+```bash
+./rtgen argon2id numeric 1 1 0 3 10 example --argon2-m 64 --argon2-t 3 --argon2-p 2 --coverage --metrics-json generation.json
+table='argon2id_numeric#1-1_0_3x10_example.rt'
+./rtsort "$table" --threads 4 --metrics-json sort.json
+./rtsort "$table" --verify
+printf '0\n2\n7\n9\n' > controls.txt
+./rcrack "$table" --test-plains controls.txt --threads 2 --batch-size 2 --results controls.csv --metrics-json lookup.json
+```
+
+The example requests 64 KiB per hash. `--argon2-p` sets the lanes within a hash. `--threads` controls independent work in the executable. For SHA-256 and Argon2id reference corpora, the evaluator derives reference digests concurrently and checks recovered bytes against the original inputs. Table lookup runs on one thread. Raw inputs use the historical sequential modes. Custom and 256 MiB Argon2id tables take known reference inputs through `--test-plains`.
 
 #### Measuring Argon2id on a campaign node
 
@@ -104,12 +113,7 @@ make argon2bench
 ./argon2bench all 10 > "argon2id-$(hostname)-$(date -u +%Y%m%dT%H%M%SZ).csv"
 ```
 
-| Selection | Memory per hash | Passes | Lanes |
-| --- | ---: | ---: | ---: |
-| `baseline` | 4 MiB | 2 | 1 |
-| `mirage` | 256 MiB | 6 | 1 |
-
-`all 10` runs one warm-up and ten measured hashes **per profile**, sequentially. Both profiles hash the bytes of `MIRAGE-benchmark` with salt `MIRAGE-TEST-0001`. Every digest is checked against an independently computed 32-byte reference. A mismatch or allocation error stops the run with a nonzero exit code.
+`all 10` runs one warm-up and ten measured hashes per profile. Both profiles hash a fixed synthetic input. Each digest is checked against an independent reference. Allocation errors and digest mismatches return a nonzero exit code.
 
 The CSV records the profile, memory in KiB, passes, lanes, sample number and elapsed wall time in milliseconds. Each row measures one call to libargon2, including its memory allocation. For a separate measurement of hashing and chain steps in either profile, `rtgen` also supports:
 
@@ -143,7 +147,7 @@ rtgen HASH CHARSET MIN_LEN MAX_LEN TABLE_INDEX CHAIN_LENGTH CHAIN_COUNT SUFFIX [
 - **SUFFIX:** identifies an output file.
 - **--threads N:** optional CPU thread count; default is 1.
 
-With `--metrics-file`, the generator writes a Prometheus snapshot at startup, every five seconds by default, and at shutdown. It counts completed chains and successful table writes separately. For worker configuration, collection and acceptance tests, see the [MIRAGE telemetry deployment guide](doc/telemetry.md).
+With `--metrics-file`, the generator writes a Prometheus snapshot at startup, every five seconds by default, and at shutdown. It counts completed chains and successful table writes separately. For worker configuration, collection and acceptance tests, see the [telemetry guide](doc/telemetry.md).
 
 Files follow the naming scheme:
 
@@ -163,7 +167,55 @@ Threads work on separate chain contexts. A single writer collects each batch's r
 
 For a fixed configuration and a chain count no greater than `N`, this avoids repeated starting indices within the table. With the tested SHA-256 configuration, files produced with **1 thread and 4 threads were byte-identical**.
 
-**Limitations:** the seed is currently hardcoded; there is no configurable global starting range; resume behavior with partially generated tables needs further tests; and boundary conditions for very small plaintext spaces require extra validation.
+### Bounded memory and sort order
+
+The three tools accept `--memory-limit MiB`, `--metrics-json PATH`, `--help`, `--version`, `--quiet` and `--verbose`. The operating system enforces the memory limit (virtual address space on Linux, committed memory on Windows). JSON reports give the independently measured resident-memory peak in bytes. Allocation and input errors return a nonzero exit code. Quiet mode suppresses regular stdout.
+
+`rtsort --threads N` orders records by endpoint, breaking ties by start index. Each thread sorts at least 16,384 records. Small blocks stay sequential. Large tables spill sorted blocks to the table's directory and merge them with bounded buffers. The default is one thread. Allow space beside the table for the runs and their merges. `rtsort TABLE --verify` checks endpoint order and record alignment. Named tables are also checked for declared count, index bounds and consistent bitmaps.
+
+### Reference corpora, checkpoints and integrity
+
+`rcrack --check-corpus FILE` streams a format-only check. Both corpus modes accept one nonempty reference per line (1–256 bytes), LF or CRLF and an optional final newline. The default batch size is 512. Repeated inputs are distinct observations. The CSV contains a row number and status. `valid` means the row passed the format check. `found` requires a byte-for-byte match in the synthetic lookup.
+
+```bash
+./rcrack --check-corpus controls.txt --batch-size 8192 --results format.csv --memory-limit 128
+./rcrack --check-corpus controls.txt --batch-size 8192 --results format.csv --resume
+```
+
+| Tool | How to resume | Integrity check |
+| --- | --- | --- |
+| `rtgen` | Repeat the original command. Include `--resume --coverage` to rebuild coverage from a partial table. | Replay the saved contiguous records and verify both indices before appending. The incomplete trailing record is overwritten. |
+| `rtsort` | Use `--resume` on the first and subsequent invocations to save sorted blocks in `TABLE.rtsort-state/`. | Check source and block fingerprints. Interrupted merges restart from the saved blocks. The sorted file is published by rename. |
+| `rcrack` reference and format checks | Supply `--results PATH` on the first invocation and add `--resume` on restart. | Verify the corpus, table descriptors, sidecars and committed CSV prefix against `PATH.state`. Discard any tail written after the last committed batch. |
+
+Keep a table with its sidecars. Newly published complete tables have a `.rt.integrity` manifest covering the records, Argon2id metadata and both coverage bitmaps. Historical tables without this baseline receive structural checks. An altered in-range index in such a file can pass structural validation. The hashed bitmap must be a subset of the visited bitmap, with the expected byte length and zero unused bits. The empty `.rt.lock` file can be reused after a process exits. Checkpoints cover process interruption. Power-loss durability depends on the filesystem.
+
+### Reading JSON metrics
+
+`--metrics-json PATH` publishes a final `rcng.run.v1` document by same-directory rename. It contains CPU and wall seconds, peak RSS, configured limit, requested threads, parameters, status, exit code and throughput with its numerator and unit. Only applicable counters appear. A force-killed process cannot publish a final report.
+
+| Scope | Numerator and subsets |
+| --- | --- |
+| Generation | `hashes` and `reductions` count operations in the current generation. `resume_validation_hashes` counts replay separately. `chains_completed` counts computed endpoints and `chains_written` counts successful record writes. |
+| Coverage (`--coverage`) | For the complete table, `positions_visited = unique_visited + revisits`. `unique_hashed` excludes positions visited only as endpoints. |
+| Sorting | `records_input` is input length in records. `records_published` counts final output. `threads_used` is the maximum used by one block. |
+| Reference lookup | `lookup_hashes_total = candidate_walk_hashes + alarm_verification_hashes`. `false_alarm_hashes` is included in alarm verification. `reference_hashes` and `table_validation_hashes` are separate. Target counts sum distinct hashes per batch. |
+| Corpus progress | `rows_processed` measures the current invocation. `rows_committed_total = rows_resumed + rows_processed`. `verified_found` includes previously committed matches. Throughput uses this invocation's rows and wall time. |
+
+### Native verification
+
+```bash
+make -C src -j4 check-runtime
+cd src
+./runtime-tests . --bench-sort
+./runtime-tests . --large-reference
+```
+
+The C++17 suite compares binary output across thread counts, exercises profile errors, memory limits and interruption recovery, and checks two million synthetic CSV row numbers. The optional benchmark alternates 1, 2 and 4 threads on the same 2,097,152 records. It prints wall time, process CPU time and peak resident bytes per trial, then checks an external merge against the sequential reference.
+
+`--large-reference` exercises the full SHA-256 reference lookup with two million distinct synthetic inputs. Ten single-digit controls occur at known positions. The test verifies every CSV row against this expected outcome under a 128 MiB process limit. One Windows run reported 10 matches, 1,999,990 misses, 93.7 s of wall time and a 10.4 MiB resident-memory peak.
+
+On one Windows host, the median end-to-end sort times for 32 MiB of records were 0.944 s (1 thread), 0.717 s (2) and 0.699 s (4) across three trials per setting. The outputs were byte-identical. An earlier series on the same host measured 0.941 s, 0.720 s and 0.799 s respectively. Both parallel settings improved on the sequential median. The faster parallel setting varied between the series.
 
 ## Preliminary performance
 
@@ -191,14 +243,6 @@ src/
 ├── charset.txt              # Named alphabets
 └── Makefile                 # Linux build
 ```
-
-## Roadmap
-
-- [ ] Make Argon2id parameters and salt configurable and record them with each table.
-- [ ] Add configurable seeds and non-overlapping global chain ranges.
-- [ ] Add automated generation/lookup regression tests and concurrency checks.
-- [ ] Improve metrics for chain revisits, endpoint duplication, effective coverage and lookup cost.
-- [ ] Evaluate additional reduction strategies and compact table formats only after baseline measurements.
 
 ## Attribution
 

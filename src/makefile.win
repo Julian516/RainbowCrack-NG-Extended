@@ -1,11 +1,11 @@
 
-CFLAGS = /nologo /MT /W3 /GX /O2
-LDFLAGS = kernel32.lib gdi32.lib libeay32.lib /nologo /subsystem:console /machine:I386
+CFLAGS = /nologo /MT /W3 /EHsc /std:c++17 /O2
+LDFLAGS = kernel32.lib gdi32.lib libeay32.lib argon2.lib psapi.lib /nologo /subsystem:console /machine:I386
 
 all: rtgen rtdump rtsort rcrack
 
 rtgen:
-	cl $(CFLAGS) Public.cpp ChainWalkContext.cpp HashAlgorithm.cpp HashRoutine.cpp RainbowTableGenerate.cpp Telemetry.cpp	\
+	cl $(CFLAGS) Public.cpp ChainWalkContext.cpp HashAlgorithm.cpp HashRoutine.cpp RainbowTableGenerate.cpp Telemetry.cpp RunMetrics.cpp FileIntegrity.cpp TableProfile.cpp	\
 	/link $(LDFLAGS) /out:rtgen.exe
 
 rtdump:
@@ -13,11 +13,11 @@ rtdump:
 	/link $(LDFLAGS) /out:rtdump.exe
 
 rtsort:
-	cl $(CFLAGS) Public.cpp RainbowTableSort.cpp	\
+	cl $(CFLAGS) Public.cpp ChainWalkContext.cpp HashAlgorithm.cpp HashRoutine.cpp RainbowTableSort.cpp RunMetrics.cpp FileIntegrity.cpp TableProfile.cpp	\
 	/link $(LDFLAGS) /out:rtsort.exe
 
 rcrack:
-	cl $(CFLAGS) Public.cpp ChainWalkContext.cpp HashAlgorithm.cpp HashRoutine.cpp HashSet.cpp MemoryPool.cpp ChainWalkSet.cpp CrackEngine.cpp RainbowCrack.cpp	\
+	cl $(CFLAGS) Public.cpp ChainWalkContext.cpp HashAlgorithm.cpp HashRoutine.cpp HashSet.cpp MemoryPool.cpp ChainWalkSet.cpp CrackEngine.cpp Corpus.cpp RainbowCrack.cpp RunMetrics.cpp FileIntegrity.cpp TableProfile.cpp	\
 	/link $(LDFLAGS) /out:rcrack.exe
 
 clean:

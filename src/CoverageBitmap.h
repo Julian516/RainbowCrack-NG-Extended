@@ -9,7 +9,7 @@
 class CoverageBitmap {
 public:
     explicit CoverageBitmap(uint64_t space)
-        : space_(space), bits_((space + 7) / 8, 0) {}
+        : space_(space), bits_(space / 8 + (space % 8 != 0), 0) {}
 
     void mark(uint64_t index) {
         if (index >= space_)
