@@ -131,7 +131,8 @@ void HashAudible(unsigned char* pPlain, int nPlainLen, unsigned char* pHash)
 }
 
 void HashSHA256(unsigned char* pPlain,int nPlainLen,unsigned char* pHash){
-	SHA256(pPlain, nPlainLen, pHash);
+	if (!SHA256(pPlain, nPlainLen, pHash))
+		throw std::runtime_error("SHA-256 failed");
 }
 
 static void HashArgon2idWithProfile(const mirage::Argon2idProfile& profile,

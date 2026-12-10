@@ -3,8 +3,7 @@
 #include <cstdint>
 #include <vector>
 #include <stdexcept>
-#include <fstream>
-#include <string>
+#include <string_view>
 
 class CoverageBitmap {
 public:
@@ -36,18 +35,8 @@ public:
         return total;
     }
 
-    bool save(const std::string& path) const {
-        std::ofstream out(path, std::ios::binary);
-        if (!out)
-            return false;
-
-        out.write(
-            reinterpret_cast<const char*>(bits_.data()),
-            bits_.size()
-        );
-
-        out.close();
-        return out.good();
+    std::string_view bytes() const {
+        return {reinterpret_cast<const char*>(bits_.data()), bits_.size()};
     }
 
 private:

@@ -451,7 +451,9 @@ void CChainWalkContext::PlainToHash()
 
 void CChainWalkContext::HashToIndex(int nPos)
 {
-	m_nIndex = (*(uint64*)m_Hash + m_nReduceOffset + nPos) % m_nPlainSpaceTotal;
+	uint64 prefix;
+	std::memcpy(&prefix, m_Hash, sizeof(prefix));
+	m_nIndex = (prefix + m_nReduceOffset + nPos) % m_nPlainSpaceTotal;
 	if (m_counters) m_counters->reductions.add();
 }
 

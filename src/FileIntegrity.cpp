@@ -63,7 +63,7 @@ std::string fingerprint(const fs::path& p) {
     hashPrefix(d,p,fs::file_size(p));
     return d.hex();
 }
-void atomicText(const fs::path& path, const std::string& data) {
+static void atomicWrite(const fs::path& path, std::string_view data) {
 #ifdef _WIN32
     auto pid = GetCurrentProcessId();
 #else
@@ -87,6 +87,7 @@ void atomicText(const fs::path& path, const std::string& data) {
     std::remove(tmp.c_str());
     throw std::runtime_error("cannot publish " + path.string());
 }
+void atomicText(const fs::path& path, const std::string& data) { atomicWrite(path, data); }
 std::string smallText(const fs::path& path) {
     std::ifstream in(path,std::ios::binary);
     std::array<char,4096> buf;
@@ -94,7 +95,10 @@ std::string smallText(const fs::path& path) {
     if (!in.eof() || in.bad()) throw std::runtime_error("invalid manifest: " + path.string());
     return {buf.data(),static_cast<size_t>(in.gcount())};
 }
-std::string tableSeal(const fs::path& table) {
+static std::string digestOrDash(const fs::path& path) {
+    return fs::exists(path) ? fingerprint(path) : "-";
+}
+static std::string sealPrefix(const fs::path& table) {
     std::string data = "rt-seal-v1\n" + fingerprint(table) + "\n";
     const auto name = table.filename().string();
     auto descriptorEnd = name.find('_');
@@ -102,23 +106,53 @@ std::string tableSeal(const fs::path& table) {
         descriptorEnd = name.find('_',descriptorEnd+1);
     // The suffix is a user label; the preceding four fields determine table semantics.
     if (descriptorEnd != name.npos) data += "descriptor="+name.substr(0,descriptorEnd)+"\n";
-    for (auto ext : {".argon2",".coverage.bin",".hashed-coverage.bin"}) {
-        fs::path path = table.string() + ext;
-        data += fs::exists(path) ? fingerprint(path) : "-";
-        data += '\n';
-    }
-    return data;
+    return data + digestOrDash(table.string() + ".argon2") + '\n';
 }
-void verifySeal(const fs::path& table) {
+std::string tableSeal(const fs::path& table) {
+    return sealPrefix(table) + digestOrDash(table.string() + ".coverage.bin") + '\n' +
+           digestOrDash(table.string() + ".hashed-coverage.bin") + '\n';
+}
+void verifySeal(const fs::path& table) { verifySeal(table, false); }
+void verifySeal(const fs::path& table, bool finishTransition) {
     auto path = table.string() + ".integrity";
     if (!fs::exists(path)) return;
     auto recorded = smallText(path), actual = tableSeal(table);
+    if (recorded == actual) return;
     const auto at = recorded.find("or\n");
-    if (recorded == actual || (at != std::string::npos &&
-        (recorded.substr(0,at) == actual || recorded.substr(at+3) == actual))) return;
+    if (at != std::string::npos && (recorded.substr(0,at) == actual || recorded.substr(at+3) == actual)) {
+        if (finishTransition) atomicText(path, actual);
+        return;
+    }
     throw std::runtime_error("table or sidecar checksum mismatch: " + table.string());
 }
 void sealTable(const fs::path& table) { atomicText(table.string()+".integrity",tableSeal(table)); }
+
+void publishCoverage(const fs::path& table, std::string_view visited, std::string_view hashed,
+                     bool extendingSeal) {
+    const auto visitedPath = table.string() + ".coverage.bin";
+    const auto hashedPath = table.string() + ".hashed-coverage.bin";
+    if (!extendingSeal) {
+        atomicWrite(visitedPath, visited);
+        atomicWrite(hashedPath, hashed);
+        return;
+    }
+    // When adding coverage to a verified table, each rename must leave a state
+    // accepted by its existing readers, even if the process dies between renames.
+    const auto manifest = table.string() + ".integrity";
+    const auto prefix = sealPrefix(table);
+    const auto oldHashed = digestOrDash(hashedPath) + '\n';
+    const auto before = prefix + digestOrDash(visitedPath) + '\n' + oldHashed;
+    Digest v, h;
+    v.add(visited.data(), visited.size());
+    h.add(hashed.data(), hashed.size());
+    const auto withVisited = prefix + v.hex() + '\n';
+    const auto middle = withVisited + oldHashed;
+    const auto after = withVisited + h.hex() + '\n';
+    atomicText(manifest, before + "or\n" + middle);
+    atomicWrite(visitedPath, visited);
+    atomicText(manifest, middle + "or\n" + after);
+    atomicWrite(hashedPath, hashed);
+}
 
 void verifyRecords(const fs::path& table, bool ordered, std::uint64_t space) {
     auto bytes = fs::file_size(table);

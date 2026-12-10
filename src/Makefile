@@ -39,12 +39,16 @@ RuntimeTests.o: ../tests/RuntimeTests.cpp
 runtime-tests: RuntimeTests.o FileIntegrity.o Public.o
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) $^ -lcrypto -o $@
 
-.PHONY: check-runtime check-telemetry clean
+.PHONY: check-runtime check-rtgen check-telemetry clean
 check-runtime: all runtime-tests
 	./runtime-tests .
 
 check-telemetry: rtgen
 	python3 ../tests/check_telemetry.py
+
+check-rtgen: rtgen argon2bench check-telemetry
+	./argon2bench all 1
+	python3 ../tests/check_rtgen.py
 
 clean:
 	rm -f $(ENGINE) $(RUNTIME) $(SEARCH) Corpus.o RuntimeTests.o Rainbow*.o Telemetry.o *.d rtgen rtdump rtsort rcrack argon2bench runtime-tests

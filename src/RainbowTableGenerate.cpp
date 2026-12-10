@@ -21,7 +21,6 @@
 
 #include <cstring>
 #include <charconv>
-#include <algorithm>
 #include "ChainWalkContext.h"
 
 #include <thread>
@@ -94,7 +93,7 @@ void Usage()
 	printf("rainbow_chain_count:  count of the rainbow chain to generate\n");
 	printf("file_title_suffix:    the string appended to the file title\n");
 	printf("                      add your comment of the generated rainbow table here\n");
-	printf("-bench [repetitions]: time hashes and chain steps (default 25 per phase for Argon2id)\n");
+	printf("-bench [repetitions]: total operations per phase, shared across --threads (default 25 for Argon2id)\n");
 	printf("resource options: --metrics-json PATH --memory-limit MiB --argon2-m KiB --argon2-t passes --argon2-p lanes\n");
 	printf("generation options: --threads N --start-chain N --coverage\n");
 	printf("  --metrics-file PATH   publish native Prometheus snapshots (default off)\n");
@@ -108,7 +107,8 @@ void Usage()
 	printf("         rtgen lm alpha 1 7 0 -bench\n");
 }
 
-bool Bench(string sHashRoutineName, string sCharsetName, int nPlainLenMin, int nPlainLenMax, int nRainbowTableIndex, int nLoop)
+static bool Bench(string sHashRoutineName, string sCharsetName, int nPlainLenMin, int nPlainLenMax,
+                  int nRainbowTableIndex, int repetitions, mirage::RunMetrics& report)
 {
 	// Setup CChainWalkContext
 	if (!CChainWalkContext::SetHashRoutine(sHashRoutineName))
@@ -125,36 +125,37 @@ bool Bench(string sHashRoutineName, string sCharsetName, int nPlainLenMin, int n
 	}
 
 	using Clock = std::chrono::steady_clock;
-	const int ratePrecision = sHashRoutineName == mirage::campaignRoutine ? 3 : 0;
-
-	// Bench hash
-	{
-		CChainWalkContext cwc;
-		cwc.GenerateRandomIndex();
-		cwc.IndexToPlain();
-
-		const auto start = Clock::now();
-		for (int i = 0; i < nLoop; i++)
-			cwc.PlainToHash();
-		const std::chrono::duration<double> elapsed = Clock::now() - start;
-		printf("%s hash speed: %.*f / s\n", sHashRoutineName.c_str(), ratePrecision, nLoop / elapsed.count());
-	}
-
-	// Bench step
-	{
-		CChainWalkContext cwc;
-		cwc.GenerateRandomIndex();
-
-		const auto start = Clock::now();
-		for (int i = 0; i < nLoop; i++)
-		{
-			cwc.IndexToPlain();
-			cwc.PlainToHash();
-			cwc.HashToIndex(i);
+	const int workers = std::min(report.threads, repetitions);
+	report.counters["benchmark_workers"] = workers;
+	report.workUnit = "hashes";
+	auto measure = [&](auto operation, const char* phase) {
+		std::vector<CChainWalkContext> contexts(workers);
+		for (int id = 0; id < workers; ++id) {
+			contexts[id].SetIndex(id % CChainWalkContext::GetPlainSpaceTotal());
+			contexts[id].IndexToPlain();
 		}
+		const auto start = Clock::now();
+		mirage::runWorkers(workers, [&](int id) {
+			const int count = repetitions / workers + (id < repetitions % workers);
+			operation(contexts[id], count);
+		});
 		const std::chrono::duration<double> elapsed = Clock::now() - start;
-		printf("%s step speed: %.*f / s\n", sHashRoutineName.c_str(), ratePrecision, nLoop / elapsed.count());
-	}
+		if (elapsed.count() <= 0) throw std::runtime_error("benchmark below clock resolution");
+		report.measurements[std::string(phase) + "_seconds"] = elapsed.count();
+		report.workCount = (report.counters["hashes"] += repetitions);
+		printf("%s %s speed: %.3f / s\n", sHashRoutineName.c_str(), phase, repetitions / elapsed.count());
+	};
+	measure([](CChainWalkContext& context, int count) {
+		for (int i = 0; i < count; ++i) context.PlainToHash();
+	}, "hash");
+	measure([](CChainWalkContext& context, int count) {
+		for (int i = 0; i < count; ++i) {
+			context.IndexToPlain();
+			context.PlainToHash();
+			context.HashToIndex(i);
+		}
+	}, "step");
+	report.counters["reductions"] = repetitions;
 	return true;
 }
 
@@ -209,15 +210,10 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 				return 1;
 			}
 		}
-		if (report.threads != 1) throw std::invalid_argument("-bench uses one thread");
-		if (profile) report.requireMemory(std::uint64_t(profile->memoryKiB) * 1024);
+		if (report.resume) throw std::invalid_argument("-bench cannot resume a table");
+		if (profile) report.requireMemory(std::uint64_t(profile->memoryKiB) * 1024 * std::min(report.threads, repetitions));
 		report.parameters["benchmark_repetitions"] = std::to_string(repetitions);
-		bool ok = Bench(argv[1], argv[2], integerArgument(argv[3]), integerArgument(argv[4]), integerArgument(argv[5]), repetitions);
-		if (ok) {
-			report.workUnit = "hashes";
-			report.workCount = report.counters["hashes"] = 2ULL * repetitions;
-			report.counters["reductions"] = repetitions;
-		}
+		bool ok = Bench(argv[1], argv[2], integerArgument(argv[3]), integerArgument(argv[4]), integerArgument(argv[5]), repetitions, report);
 		return ok ? 0 : 1;
 	}
 
@@ -272,24 +268,14 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 
 			const char* input = argv[++i];
 
-			if (input[0] == '-')
+			const char* end = input + std::strlen(input);
+			const auto parsed = std::from_chars(input, end, startChain);
+			if (startChainProvided || parsed.ec != std::errc{} || parsed.ptr != end)
 			{
 				fprintf(stderr, "Invalid start-chain\n");
 				return 1;
 			}
 
-			errno = 0;
-			char* end = nullptr;
-
-			unsigned long long value = strtoull(input, &end, 10);
-
-			if (errno || end == input || *end != '\0')
-			{
-				fprintf(stderr, "Invalid start-chain\n");
-				return 1;
-			}
-
-			startChain = static_cast<uint64_t>(value);
 			startChainProvided = true;
 		}
 		else
@@ -308,6 +294,8 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 	int nRainbowChainLen     = integerArgument(argv[6]);
 	int nRainbowChainCount   = integerArgument(argv[7]);
 	string sFileTitleSuffix  = argv[8];
+	if (sFileTitleSuffix.find_first_of("/\\") != string::npos)
+		throw std::invalid_argument("table suffix must be a filename component");
 
 	report.parameters["charset"] = sCharsetName;
 	report.parameters["plain_length_min"] = std::to_string(nPlainLenMin);
@@ -395,27 +383,18 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 
 	report.protect(szFileName);
 	report.protect(std::string(szFileName) + ".integrity");
-	if (report.resume && !std::filesystem::exists(szFileName)) throw std::runtime_error("no table to resume");
 	report.protect(std::string(szFileName) + ".coverage.bin");
 	report.protect(std::string(szFileName) + ".hashed-coverage.bin");
 	report.protect(std::string(szFileName) + ".argon2");
 	report.protect(metrics.file);
 	report.protect(std::string(szFileName)+".lock");
 	mirage::FileLock tableLock(std::string(szFileName)+".lock");
-	if (profile) {
-		if (mirage::samePath(metrics.file,std::string(szFileName) + ".argon2"))
-			throw std::invalid_argument("Prometheus path conflicts with profile metadata");
-		mirage::recordProfile(szFileName,sHashRoutineName,*profile);
-	}
-	// Open file
 	FILE* file = fopen(szFileName, "r+b");
-	if (!file && errno == ENOENT) file = fopen(szFileName, "w+bx");
-	if (file == NULL)
-	{
+	if (!file && errno != ENOENT) {
 		perror(szFileName);
 		return 1;
 	}
-
+	if (!file && report.resume) throw std::runtime_error("no table to resume");
 	std::unique_ptr<FILE, decltype(&fclose)> tableOwner(file,fclose);
 	// Each writer call below commits a batch of whole records directly to the file.
 	#ifdef _WIN32
@@ -425,17 +404,53 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 	auto seekTable = fseeko;
 	auto tellTable = ftello;
 #endif
-	std::int64_t bytes;
-	if (setvbuf(file, nullptr, _IONBF, 0) != 0 || seekTable(file, 0, SEEK_END) != 0 ||
-	    (bytes = tellTable(file)) < 0 || bytes > std::int64_t(nRainbowChainCount) * 16) {
+	std::int64_t bytes = 0;
+	if (file && (setvbuf(file, nullptr, _IONBF, 0) != 0 || seekTable(file, 0, SEEK_END) != 0 ||
+	    (bytes = tellTable(file)) < 0 || bytes > std::int64_t(nRainbowChainCount) * 16)) {
 		fprintf(stderr, "Cannot resume table with invalid size: %s\n", szFileName);
 		tableOwner.reset();
 		return 1;
 	}
-	if (bytes == std::int64_t(nRainbowChainCount)*16) mirage::verifySeal(szFileName);
 	const int existing = static_cast<int>(bytes / 16);
+	const bool complete = existing == nRainbowChainCount;
+	const bool sealed = std::filesystem::exists(std::string(szFileName) + ".integrity");
+	if (!file && sealed) throw std::runtime_error("sealed table is missing");
+	if (complete && sealed) mirage::verifySeal(szFileName, report.resume);
+	const bool replayComplete = report.resume && (!sealed ||
+		(coverageEnabled && !std::filesystem::exists(std::string(szFileName) + ".hashed-coverage.bin")));
+	if (coverageEnabled && existing > 0 && !report.resume)
+		throw std::invalid_argument("existing table requires --resume for coverage");
+
+	if (!complete || replayComplete) {
+		const auto bitmapBytes = coverageEnabled ? space / 8 + (space % 8 != 0) : 0;
+		if (bitmapBytes > SIZE_MAX) throw std::length_error("coverage exceeds addressable size");
+		// During replay only one hash is active. During generation each worker can hold
+		// an Argon2 matrix while both sets of worker bitmaps are resident.
+		const int hashWorkers = std::max(int(existing > 0), std::min(threadCount, nRainbowChainCount - existing));
+		const std::uint64_t hashBytes = profile && nRainbowChainLen > 1
+			? std::uint64_t(profile->memoryKiB) * 1024 * hashWorkers : 0;
+		report.requireMemory(hashBytes);
+		if (report.memoryLimit &&
+		    (bitmapBytes > (report.memoryLimit - hashBytes) / (2ULL * threadCount) ||
+		     bitmapBytes > report.memoryLimit / (2ULL * (threadCount + 1))))
+			throw std::runtime_error("hash and coverage working set exceeds --memory-limit");
+	}
+	if (profile) {
+		if (mirage::samePath(metrics.file, std::string(szFileName) + ".argon2"))
+			throw std::invalid_argument("Prometheus path conflicts with profile metadata");
+		if (sealed) mirage::readProfile(szFileName, report);
+		else mirage::recordProfile(szFileName, sHashRoutineName, *profile);
+	}
+	if (!file) {
+		file = fopen(szFileName, "w+bx");
+		tableOwner.reset(file);
+		if (!file || setvbuf(file, nullptr, _IONBF, 0) != 0) {
+			perror(szFileName);
+			return 1;
+		}
+	}
 	report.workUnit = "hashes";
-	report.counters = {{"chains_resumed",static_cast<uint64_t>(existing)},{"chains_started",0},{"chains_completed",0},
+	report.counters = {{"chains_resumed",static_cast<uint64_t>(existing)},{"generation_threads_used",0},{"chains_started",0},{"chains_completed",0},
 	                   {"chains_written",0},{"hashes",0},{"reductions",0}};
 	std::unique_ptr<mirage::Telemetry> telemetry;
 	{
@@ -456,17 +471,6 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 		}
 	}
 
-	// Coverage must start from an empty rainbow table
-	if (coverageEnabled && existing > 0 && !report.resume)
-	{
-		fprintf(stderr,
-			"Error: --coverage requires an empty table.\n"
-			"Use a new file suffix to start a fresh generation.\n");
-
-		tableOwner.reset();
-		return 1;
-	}
-
 	auto saveCoverage = [&](std::uint64_t visits, std::uint64_t unique, std::uint64_t uniqueHashed) {
 		const auto revisits = visits-unique;
 		report.counters["positions_visited"] = visits;
@@ -476,10 +480,7 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 		report.measurements["visited_fraction"] = double(unique)/space;
 		report.measurements["hashed_fraction"] = double(uniqueHashed)/space;
 	};
-	bool rebuildCoverage = coverageEnabled && report.resume &&
-		(!std::filesystem::exists(std::string(szFileName)+".integrity") ||
-		 !std::filesystem::exists(std::string(szFileName)+".hashed-coverage.bin"));
-	if (existing == nRainbowChainCount && !rebuildCoverage)
+	if (complete && !replayComplete)
 	{
 		mirage::verifyRecords(szFileName,false,space);
 		mirage::BitmapCounts counts;
@@ -508,11 +509,6 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 
 	constexpr int BATCH_SIZE = 1024;
 
-	const auto bitmapBytes = space / 8 + (space % 8 != 0);
-	if (coverageEnabled && bitmapBytes > SIZE_MAX) throw std::length_error("coverage exceeds addressable size");
-	if (coverageEnabled && report.memoryLimit && bitmapBytes > report.memoryLimit / (2ULL * (threadCount + 1)))
-		throw std::runtime_error("coverage exceeds --memory-limit");
-	if (profile) report.requireMemory(std::uint64_t(profile->memoryKiB) * 1024 * std::min(threadCount,nRainbowChainCount-existing));
 	std::unique_ptr<mirage::WorkerCounters[]> jsonWorkers;
 	if (!telemetry && !report.jsonPath.empty()) jsonWorkers.reset(new mirage::WorkerCounters[threadCount]);
 	// One coverage bitmap per thread to avoid concurrent writes
@@ -539,6 +535,7 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 		if (fseek(file,0,SEEK_SET)) throw std::runtime_error("cannot read checkpoint");
 		CChainWalkContext check;
 		for (int i = 0; i < existing; ++i) {
+			if (int sig = stopSignal.load(std::memory_order_relaxed)) return 128 + sig;
 			ChainRecord record{};
 			if (fread(&record,sizeof(record),1,file) != 1 ||
 			    record.start != deterministicStart(startChain+i,20261118ULL,space))
@@ -635,13 +632,17 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 		catch (...) { failure = std::current_exception(); }
 		if (!report.jsonPath.empty()) {
 			uint64_t hashes = 0, reductions = 0, started = 0, finished = 0;
+			unsigned occupied = 0;
 			for (int t = 0; t < threadCount; ++t) {
 				auto* w = telemetry ? telemetry->worker(t) : &jsonWorkers[t];
 				hashes += w->hashes.read();
 				reductions += w->reductions.read();
-				started += w->started.read();
+				const auto assigned = w->started.read();
+				started += assigned;
+				if (assigned != 0) ++occupied;
 				finished += w->completed.read();
 			}
+			report.counters["generation_threads_used"] = occupied;
 			report.workCount = report.counters["hashes"] = hashes;
 			report.counters["reductions"] = reductions;
 			report.counters["chains_started"] = started;
@@ -682,6 +683,9 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 
 	printf("\n");
 
+	if (fclose(tableOwner.release()) != 0) { perror("table close"); return 1; }
+	if (int sig = stopSignal.load(std::memory_order_relaxed)) return 128 + sig;
+	if (sealed && !complete) mirage::verifySeal(szFileName);
 	// Compute and save coverage statistics
 	if (coverageEnabled)
 	{
@@ -697,17 +701,12 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 		// Count distinct candidates
 		const uint64_t unique = globalCoverage.count();
 
-                CoverageBitmap globalHashed(space);
-                for (const auto& mask : hashedMasks)
-                    globalHashed.merge(*mask);
+		CoverageBitmap globalHashed(space);
+		for (const auto& mask : hashedMasks)
+			globalHashed.merge(*mask);
 
-                const uint64_t uniqueHashed = globalHashed.count();
-
-                if (uniqueHashed > unique) {
-                    fprintf(stderr, "Invalid hashed coverage count\n");
-                    tableOwner.reset();
-                    return 1;
-                }
+		const uint64_t uniqueHashed = globalHashed.count();
+		if (uniqueHashed > unique) throw std::runtime_error("invalid hashed coverage count");
 
 		// Total visited positions, including revisits
 		const uint64_t visits =
@@ -717,27 +716,7 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 		const uint64_t revisits = visits - unique;
 		saveCoverage(visits,unique,uniqueHashed);
 
-		// Save the bitmap alongside the rainbow table
-		const std::string coveragePath =
-			std::string(szFileName) + ".coverage.bin";
-
-		if (!globalCoverage.save(coveragePath))
-		{
-			fprintf(stderr, "Failed to save coverage bitmap\n");
-			tableOwner.reset();
-			return 1;
-		}
-
-		// Display statistics
-
-                const std::string hashedPath =
-                    std::string(szFileName) + ".hashed-coverage.bin";
-
-                if (!globalHashed.save(hashedPath)) {
-                    fprintf(stderr, "Failed to save hashed coverage bitmap\n");
-                    tableOwner.reset();
-                    return 1;
-                }
+		mirage::publishCoverage(szFileName, globalCoverage.bytes(), globalHashed.bytes(), sealed);
 
                 printf("Unique hashed candidates : %llu\n",
                     static_cast<unsigned long long>(uniqueHashed));
@@ -760,8 +739,6 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 			static_cast<double>(space));
 	}
 
-	// Close
-	if (fclose(tableOwner.release()) != 0) { perror("table close"); return 1; }
 	if (int sig = stopSignal.load(std::memory_order_relaxed)) return 128 + sig;
 	mirage::verifyBitmaps(szFileName,space);
 	mirage::sealTable(szFileName);

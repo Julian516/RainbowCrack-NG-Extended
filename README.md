@@ -121,7 +121,11 @@ The CSV records the profile, memory in KiB, passes, lanes, sample number and ela
 ./rtgen argon2idm4t2p1 numeric 1 4 0 -bench
 ```
 
-This runs 25 hashes followed by 25 chain steps. Add a positive repetition count after `-bench` to change the number of operations per phase. Run `make check-argon2id` from `src/` with Python 3 installed to verify both registered profiles through generation, a reference digest, sorting and lookup in a temporary directory.
+This runs 25 hashes followed by 25 chain steps. An explicit repetition count is the total per phase, shared across the requested workers. Each worker starts from a reproducible index. The rates include thread launch and join. With `--metrics-json`, the report records `benchmark_workers`, `hash_seconds` and `step_seconds`.
+
+Run `make -C src -B check-rtgen` from the repository root to rebuild the generator and test it in temporary directories. The checks cover reference records for SHA-256 and Argon2id, both coverage bitmaps, parallel benchmarks, interrupted runs and rejected writes. Testing the 256 MiB profile with four workers requires 1 GiB for Argon2id plus process overhead.
+
+`make -C src check-argon2id` also exercises the named profiles through sorting and lookup.
 
 ### Fixed-length lowercase passwords
 
@@ -165,11 +169,13 @@ Threads work on separate chain contexts. A single writer collects each batch's r
 \operatorname{start}(i) = (a i + b) \bmod N, \qquad \gcd(a,N)=1.
 \]
 
-For a fixed configuration and a chain count no greater than `N`, this avoids repeated starting indices within the table. With the tested SHA-256 configuration, files produced with **1 thread and 4 threads were byte-identical**.
+For a fixed configuration and a chain count no greater than `N`, this avoids repeated starting indices within the table. In a generation JSON report, `threads_requested` is the configured count and `counters.generation_threads_used` counts worker slots that started at least one new chain. Replaying a checkpoint is accounted for separately.
 
 ### Bounded memory and sort order
 
 The three tools accept `--memory-limit MiB`, `--metrics-json PATH`, `--help`, `--version`, `--quiet` and `--verbose`. The operating system enforces the memory limit (virtual address space on Linux, committed memory on Windows). JSON reports give the independently measured resident-memory peak in bytes. Allocation and input errors return a nonzero exit code. Quiet mode suppresses regular stdout.
+
+Before creating a table, `rtgen` checks the combined size of concurrent Argon2id matrices and coverage bitmaps against the cap. Bitmap merging is a separate allocation phase. Thread stacks, libraries and allocator overhead also count toward the operating system limit.
 
 `rtsort --threads N` orders records by endpoint, breaking ties by start index. Each thread sorts at least 16,384 records. Small blocks stay sequential. Large tables spill sorted blocks to the table's directory and merge them with bounded buffers. The default is one thread. Allow space beside the table for the runs and their merges. `rtsort TABLE --verify` checks endpoint order and record alignment. Named tables are also checked for declared count, index bounds and consistent bitmaps.
 
@@ -184,7 +190,7 @@ The three tools accept `--memory-limit MiB`, `--metrics-json PATH`, `--help`, `-
 
 | Tool | How to resume | Integrity check |
 | --- | --- | --- |
-| `rtgen` | Repeat the original command. Include `--resume --coverage` to rebuild coverage from a partial table. | Replay the saved contiguous records and verify both indices before appending. The incomplete trailing record is overwritten. |
+| `rtgen` | Repeat the original command. Include `--resume --coverage` to rebuild coverage from a partial table. | Verify the start and endpoint of each saved record before appending. Overwrite an incomplete trailing record. Explicit `--resume` also replays a full unsealed generation checkpoint before publishing its manifest. |
 | `rtsort` | Use `--resume` on the first and subsequent invocations to save sorted blocks in `TABLE.rtsort-state/`. | Check source and block fingerprints. Interrupted merges restart from the saved blocks. The sorted file is published by rename. |
 | `rcrack` reference and format checks | Supply `--results PATH` on the first invocation and add `--resume` on restart. | Verify the corpus, table descriptors, sidecars and committed CSV prefix against `PATH.state`. Discard any tail written after the last committed batch. |
 
