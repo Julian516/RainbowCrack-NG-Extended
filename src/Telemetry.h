@@ -38,7 +38,7 @@ public:
     ~Telemetry();
     WorkerCounters* worker(int id) { return &workers[id]; }
     void wrote(unsigned count) { written.add(count); }
-    void success() { succeeded = true; }
+    void success() { succeeded.store(true, std::memory_order_relaxed); }
 
 private:
     void publish(bool active) noexcept;
@@ -52,7 +52,8 @@ private:
     LocalCounter written;
     std::mutex mutex;
     std::condition_variable wake;
-    bool stopping = false, succeeded = false, exportFailed = false;
+    bool stopping = false, exportFailed = false;
+    std::atomic<bool> succeeded{false};
     std::thread reporter;
 };
 

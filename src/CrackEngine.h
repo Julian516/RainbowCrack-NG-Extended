@@ -7,6 +7,7 @@
 #ifndef _CRACKENGINE_H
 #define _CRACKENGINE_H
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -21,6 +22,13 @@ class CCrackEngine
 public:
 	explicit CCrackEngine(std::uint64_t memoryLimit = 0, int nThreads = 1);
 	virtual ~CCrackEngine();
+
+	// Cooperative SIGINT/SIGTERM stop. The signal handler stores the signal
+	// number; worker loops and the table loop poll it with relaxed loads, so
+	// a long lookup can stop cleanly instead of dying mid-table.
+	static void RequestStop(int signal) { stopSignal().store(signal, std::memory_order_relaxed); }
+	static int StopSignal() { return stopSignal().load(std::memory_order_relaxed); }
+	static void ClearStop() { stopSignal().store(0, std::memory_order_relaxed); }
 
 private:
 	// One chain walk cache per worker. Allocated once in Run() and reused for
@@ -52,6 +60,12 @@ private:
 		string& sPlain, string& sBinary);
 	void SearchTableChunk(RainbowChain* pChain, int nRainbowChainLen, int nRainbowChainCount, CHashSet& hs);
 	bool SearchRainbowTable(string sPathName, CHashSet& hs);
+
+	static std::atomic<int>& stopSignal()
+	{
+		static std::atomic<int> signal{0};
+		return signal;
+	}
 
 public:
 	int peakLookupWorkers() const { return m_peakLookupWorkers; }

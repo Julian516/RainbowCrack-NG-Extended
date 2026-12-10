@@ -417,7 +417,8 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 	if (!file && sealed) throw std::runtime_error("sealed table is missing");
 	if (complete && sealed) mirage::verifySeal(szFileName, report.resume);
 	const bool replayComplete = report.resume && (!sealed ||
-		(coverageEnabled && !std::filesystem::exists(std::string(szFileName) + ".hashed-coverage.bin")));
+		(coverageEnabled && (!std::filesystem::exists(std::string(szFileName) + ".hashed-coverage.bin") ||
+		                     !std::filesystem::exists(std::string(szFileName) + ".coverage.bin"))));
 	if (coverageEnabled && existing > 0 && !report.resume)
 		throw std::invalid_argument("existing table requires --resume for coverage");
 
@@ -510,7 +511,7 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 	constexpr int BATCH_SIZE = 1024;
 
 	std::unique_ptr<mirage::WorkerCounters[]> jsonWorkers;
-	if (!telemetry && !report.jsonPath.empty()) jsonWorkers.reset(new mirage::WorkerCounters[threadCount]);
+	if (!telemetry) jsonWorkers.reset(new mirage::WorkerCounters[threadCount]);
 	// One coverage bitmap per thread to avoid concurrent writes
 	std::vector<std::unique_ptr<CoverageBitmap>> coverageMasks;
 	std::vector<std::unique_ptr<CoverageBitmap>> hashedMasks;
@@ -533,9 +534,14 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 	// deterministic start and endpoint before extending it or accepting its coverage.
 	if (existing) {
 		if (fseek(file,0,SEEK_SET)) throw std::runtime_error("cannot read checkpoint");
+		// This re-walks existing x (chainLen-1) hashes; large Argon2id prefixes
+		// need visible progress or the operator assumes a hang.
+		printf("validating %d existing chains (resume checkpoint)...\n", existing);
 		CChainWalkContext check;
 		for (int i = 0; i < existing; ++i) {
 			if (int sig = stopSignal.load(std::memory_order_relaxed)) return 128 + sig;
+			if (i % 4096 == 0)
+				printf("\rvalidating chain %d/%d", i, existing);
 			ChainRecord record{};
 			if (fread(&record,sizeof(record),1,file) != 1 ||
 			    record.start != deterministicStart(startChain+i,20261118ULL,space))
@@ -555,6 +561,7 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 			if (coverageEnabled) coverageMasks[0]->mark(record.end);
 			report.counters["resume_validation_hashes"] += nRainbowChainLen-1;
 		}
+		printf("\rvalidating chain %d/%d\n", existing, existing);
 		if (seekTable(file,std::int64_t(existing)*16,SEEK_SET)) throw std::runtime_error("cannot seek to checkpoint");
 	}
 
@@ -630,7 +637,7 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 		std::exception_ptr failure;
 		try { mirage::runWorkers(threadCount,worker); }
 		catch (...) { failure = std::current_exception(); }
-		if (!report.jsonPath.empty()) {
+		{
 			uint64_t hashes = 0, reductions = 0, started = 0, finished = 0;
 			unsigned occupied = 0;
 			for (int t = 0; t < threadCount; ++t) {
@@ -651,11 +658,22 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 		if (failure) std::rethrow_exception(failure);
 		// Resumption uses a contiguous prefix. Finished slots after a hole must be recomputed.
 		const size_t prefix = std::find(ready.begin(), ready.end(), 0) - ready.begin();
-		const size_t committed = fwrite(records.data(), sizeof(ChainRecord), prefix, file);
+		// A short fwrite with EINTR (e.g. SIGINT while stopping) must not be
+		// reported as a corrupt table write.
+		size_t committed = 0;
+		while (committed < prefix) {
+			size_t chunk = fwrite(reinterpret_cast<const char*>(records.data()) + committed * sizeof(ChainRecord),
+			                      sizeof(ChainRecord), prefix - committed, file);
+			committed += chunk;
+			if (chunk == 0) {
+				if (errno == EINTR) { clearerr(file); continue; }
+				break;
+			}
+		}
 		report.counters["chains_written"] += committed;
 		if (telemetry) telemetry->wrote(static_cast<unsigned>(committed));
 		if (committed != prefix || ferror(file)) {
-			perror("table write");
+			if (errno != EINTR) perror("table write");
 			tableOwner.reset();
 			return 1;
 		}

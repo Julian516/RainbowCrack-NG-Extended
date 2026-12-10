@@ -117,12 +117,19 @@
 
 //////////////////////////////////////////////////////////////////////
 
-unsigned int GetFileLen(FILE* file)
+uint64 GetFileLen(FILE* file)
 {
-	unsigned int pos = ftell(file);
-	fseek(file, 0, SEEK_END);
-	unsigned int len = ftell(file);
-	fseek(file, pos, SEEK_SET);
+#ifdef _WIN32
+	uint64 pos = _ftelli64(file);
+	_fseeki64(file, 0, SEEK_END);
+	uint64 len = _ftelli64(file);
+	_fseeki64(file, pos, SEEK_SET);
+#else
+	uint64 pos = static_cast<uint64>(ftello(file));
+	fseeko(file, 0, SEEK_END);
+	uint64 len = static_cast<uint64>(ftello(file));
+	fseeko(file, static_cast<off_t>(pos), SEEK_SET);
+#endif
 
 	return len;
 }
@@ -304,18 +311,29 @@ unsigned long GetAvailPhysMemorySize()
 #endif
 }
 
-void ParseHash(string sHash, unsigned char* pHash, int& nHashLen)
+bool ParseHash(string sHash, unsigned char* pHash, int& nHashLen, std::size_t capacity)
 {
+	nHashLen = sHash.size() / 2;
+	if (sHash.size() % 2 != 0 || capacity < static_cast<std::size_t>(nHashLen))
+		return false;
+
 	int i;
-	for (i = 0; i < sHash.size() / 2; i++)
+	for (i = 0; i < nHashLen; i++)
 	{
-		string sSub = sHash.substr(i * 2, 2);
-		int nValue;
-		sscanf(sSub.c_str(), "%02x", &nValue);
-		pHash[i] = (unsigned char)nValue;
+		auto nibble = [](char c) -> int {
+			if (c >= '0' && c <= '9') return c - '0';
+			if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+			if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+			return -1;
+		};
+		int hi = nibble(sHash[i * 2]);
+		int lo = nibble(sHash[i * 2 + 1]);
+		if (hi < 0 || lo < 0)
+			return false;
+		pHash[i] = static_cast<unsigned char>((hi << 4) | lo);
 	}
 
-	nHashLen = sHash.size() / 2;
+	return true;
 }
 
 void Logo()

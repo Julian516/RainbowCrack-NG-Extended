@@ -37,7 +37,7 @@ int main(int argc, char* argv[])
 	}
 
 	// Dump
-	if (GetFileLen(file) != nRainbowChainCount * 16)
+	if (GetFileLen(file) != static_cast<uint64>(nRainbowChainCount) * 16)
 		printf("rainbow table size check fail\n");
 	else
 	{

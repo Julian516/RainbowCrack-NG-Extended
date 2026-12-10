@@ -182,7 +182,7 @@ void Telemetry::publish(bool active) noexcept {
         metric("elapsed_seconds", std::chrono::duration<double>(Clock::now() - start).count());
         metric("snapshot_timestamp_seconds", std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count());
         metric("run_active", int(active));
-        metric("run_success", int(!active && succeeded));
+        metric("run_success", int(!active && succeeded.load(std::memory_order_relaxed)));
         replaceFile(options.file, out.str());
         exportFailed = false;
     } catch (const std::exception& e) {

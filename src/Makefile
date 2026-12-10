@@ -13,16 +13,16 @@ all: rtgen rtdump rtsort rcrack argon2bench
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
 rtgen: RainbowTableGenerate.o Telemetry.o $(ENGINE) $(RUNTIME)
-	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 rtdump: RainbowTableDump.o $(ENGINE)
-	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 rtsort: RainbowTableSort.o $(ENGINE) $(RUNTIME)
-	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 rcrack: RainbowCrack.o Corpus.o $(ENGINE) $(RUNTIME) $(SEARCH)
-	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 argon2bench: Argon2idBench.cpp Argon2idProfile.h
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -O3 -I/usr/local/include $(LDFLAGS) Argon2idBench.cpp -largon2 -o $@

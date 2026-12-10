@@ -14,6 +14,7 @@
 #include "Corpus.h"
 #include "TableValidation.h"
 #include <cinttypes>
+#include <csignal>
 
 #ifdef _WIN32
 	#include <io.h>
@@ -39,8 +40,7 @@
 
 #ifdef _WIN32
 void GetTableList(string sWildCharPathName, vector<string>& vPathName)
-{
-	vPathName.clear();
+{	vPathName.clear();
 
 	string sPath;
 	int n = sWildCharPathName.find_last_of("/\\\\");
@@ -83,6 +83,17 @@ void GetTableList(int argc, char* argv[], vector<string>& vPathName)
 	}
 }
 #endif
+
+// Cooperative stop for long lookups: workers poll CCrackEngine::StopSignal().
+void requestStop(int signal) { CCrackEngine::RequestStop(signal); }
+void installStopHandlers()
+{
+	std::signal(SIGINT, requestStop);
+	std::signal(SIGTERM, requestStop);
+#ifdef SIGBREAK
+	std::signal(SIGBREAK, requestStop);
+#endif
+}
 
 bool NormalizeHash(string& sHash)
 {
@@ -250,6 +261,8 @@ static int evaluateCorpus(const vector<string>& tables, const string& path,
 		const bool ok = engine.Run(tables,targets);
 		PrintStatistics(engine,targets,run);
 		if (!ok) throw std::runtime_error("reference table lookup failed");
+		if (CCrackEngine::StopSignal() != 0)
+			throw std::runtime_error("interrupted by signal");
 		vector<unsigned char> matches(plains.size());
 		for (size_t i = 0; i < plains.size(); ++i) {
 			string display, bytes;
@@ -288,6 +301,8 @@ void Usage()
 
 static int lookup(int argc, char* argv[], mirage::RunMetrics& report)
 {
+	CCrackEngine::ClearStop();
+	installStopHandlers();
 	if (argc == 3 && string(argv[1]) == "--check-corpus") {
 		if (report.threads != 1)
 			throw std::invalid_argument("--check-corpus uses a single reader");
@@ -350,7 +365,11 @@ static int lookup(int argc, char* argv[], mirage::RunMetrics& report)
 		if (!corpusMode && (algorithm == mirage::customRoutine || algorithm == mirage::campaignRoutine))
 			throw std::invalid_argument("use the original test corpus with --test-plains");
 		if (corpusMode) {
-			if (label == "mixed" || (!profile && algorithm != "sha256") || (corpusProfile && (!profile || !(*corpusProfile == *profile))))
+			if (label == "mixed")
+				throw std::invalid_argument("test corpus tables must use one algorithm");
+			if (!profile && algorithm != "sha256")
+				throw std::invalid_argument("unknown test corpus table algorithm: " + algorithm);
+			if (corpusProfile && (!profile || !(*corpusProfile == *profile)))
 				throw std::invalid_argument("test corpus tables must use the same Argon2id profile");
 			corpusProfile = profile;
 			if (algorithm == mirage::customRoutine) mirage::configuredProfile = profile;
@@ -437,6 +456,8 @@ static int lookup(int argc, char* argv[], mirage::RunMetrics& report)
 	// Run
 	CCrackEngine ce(report.memoryLimit, report.threads);
 	bool searched = ce.Run(vPathName, hs);
+	if (int sig = CCrackEngine::StopSignal(); sig != 0)
+		return 128 + sig;
 
 	// Statistics
 	PrintStatistics(ce, hs, report);
@@ -489,9 +510,8 @@ static int lookup(int argc, char* argv[], mirage::RunMetrics& report)
 			{
 				unsigned char NTLMHash[16];
 				int nHashLen;
-				ParseHash(vNTLMHash[i], NTLMHash, nHashLen);
-				if (nHashLen != 16)
-					printf("debug: nHashLen mismatch\n");
+				if (!ParseHash(vNTLMHash[i], NTLMHash, nHashLen, sizeof(NTLMHash)) || nHashLen != 16)
+					throw std::invalid_argument("invalid NTLM hash in pwdump record");
 				string sNTLMPassword;
 				if (LMPasswordCorrectCase(sPlain, NTLMHash, sNTLMPassword))
 				{

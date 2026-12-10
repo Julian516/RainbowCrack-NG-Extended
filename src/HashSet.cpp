@@ -117,9 +117,9 @@ bool CHashSet::GetPlain(string sHash, string& sPlain, string& sBinary)
 	return false;
 }
 
-int CHashSet::GetStatHashFound()
+std::uint64_t CHashSet::GetStatHashFound()
 {
-	int nHashFound = 0;
+	std::uint64_t nHashFound = 0;
 	int i;
 	for (i = 0; i < m_vHash.size(); i++)
 	{
@@ -130,7 +130,7 @@ int CHashSet::GetStatHashFound()
 	return nHashFound;
 }
 
-int CHashSet::GetStatHashTotal()
+std::uint64_t CHashSet::GetStatHashTotal()
 {
-	return m_vHash.size();
+	return static_cast<std::uint64_t>(m_vHash.size());
 }

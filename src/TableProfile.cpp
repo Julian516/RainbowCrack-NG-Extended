@@ -97,6 +97,10 @@ void recordProfile(const std::string& table, const std::string& name, Argon2idPr
         } while (!file && errno == EEXIST);
         if (!file) throw std::runtime_error("cannot create table metadata");
         bool ok = std::fwrite(data.data(),1,data.size(),file) == data.size();
+#ifndef _WIN32
+        if (ok && std::fflush(file) != 0) ok = false;
+        if (ok && fsync(fileno(file)) != 0) ok = false;
+#endif
         ok = std::fclose(file) == 0 && ok;
         std::error_code err;
         // Publish complete metadata without replacing a competing profile.

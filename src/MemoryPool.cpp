@@ -32,7 +32,7 @@ CMemoryPool::~CMemoryPool()
 	}
 }
 
-unsigned char* CMemoryPool::Allocate(unsigned int nFileLen, unsigned int& nAllocatedSize)
+unsigned char* CMemoryPool::Allocate(std::uint64_t nFileLen, unsigned int& nAllocatedSize)
 {
 	if (nFileLen <= m_nMemSize)
 	{
@@ -42,7 +42,7 @@ unsigned char* CMemoryPool::Allocate(unsigned int nFileLen, unsigned int& nAlloc
 
 	unsigned int nTargetSize;
 	if (nFileLen < m_nMemMax)
-		nTargetSize = nFileLen;
+		nTargetSize = static_cast<unsigned int>(nFileLen);
 	else
 		nTargetSize = m_nMemMax;
 

@@ -17,12 +17,12 @@ public:
 
 private:
 	unsigned char* m_pMem;
-	unsigned int m_nMemSize;
+	std::uint64_t m_nMemSize;
 
 	unsigned int m_nMemMax;
 
 public:
-	unsigned char* Allocate(unsigned int nFileLen, unsigned int& nAllocatedSize);
+	unsigned char* Allocate(std::uint64_t nFileLen, unsigned int& nAllocatedSize);
 };
 
 #endif

@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 #include <list>
+#include <cstddef>
 using namespace std;
 
 #ifdef _WIN32
@@ -39,7 +40,7 @@ struct RainbowChain
 #define MIN_HASH_LEN  8
 #define MAX_HASH_LEN  256
 
-unsigned int GetFileLen(FILE* file);
+uint64 GetFileLen(FILE* file);
 string TrimString(string s);
 bool ReadLinesFromFile(string sPathName, vector<string>& vLine);
 bool SeperateString(string s, string sSeperator, vector<string>& vPart);
@@ -47,7 +48,7 @@ string uint64tostr(uint64 n);
 string uint64tohexstr(uint64 n);
 string HexToStr(const unsigned char* pData, int nLen);
 unsigned long GetAvailPhysMemorySize();
-void ParseHash(string sHash, unsigned char* pHash, int& nHashLen);
+bool ParseHash(string sHash, unsigned char* pHash, int& nHashLen, std::size_t capacity);
 
 void Logo();
 

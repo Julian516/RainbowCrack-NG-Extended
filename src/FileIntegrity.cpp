@@ -11,6 +11,8 @@
 #include <share.h>
 #else
 #include <sys/file.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -63,6 +65,16 @@ std::string fingerprint(const fs::path& p) {
     hashPrefix(d,p,fs::file_size(p));
     return d.hex();
 }
+static void fsyncParentDirectory(const fs::path& path) {
+#ifndef _WIN32
+    // A rename is not durable until the parent directory entry is committed.
+    int dir = ::open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY);
+    if (dir != -1) { ::fsync(dir); ::close(dir); }
+#else
+    (void)path;
+#endif
+}
+
 static void atomicWrite(const fs::path& path, std::string_view data) {
 #ifdef _WIN32
     auto pid = GetCurrentProcessId();
@@ -78,11 +90,15 @@ static void atomicWrite(const fs::path& path, std::string_view data) {
     } while (!f && errno == EEXIST);
     if (!f) throw std::runtime_error("cannot create temporary file for " + path.string());
     bool ok = std::fwrite(data.data(),1,data.size(),f) == data.size();
+#ifndef _WIN32
+    if (ok && std::fflush(f) != 0) ok = false;
+    if (ok && fsync(fileno(f)) != 0) ok = false;
+#endif
     ok = std::fclose(f) == 0 && ok;
 #ifdef _WIN32
-    if (ok && MoveFileExW(fs::path(tmp).c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING)) return;
+    if (ok && MoveFileExW(fs::path(tmp).c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING)) { return; }
 #else
-    if (ok && std::rename(tmp.c_str(),path.c_str()) == 0) return;
+    if (ok && std::rename(tmp.c_str(),path.c_str()) == 0) { fsyncParentDirectory(path); return; }
 #endif
     std::remove(tmp.c_str());
     throw std::runtime_error("cannot publish " + path.string());
@@ -98,7 +114,13 @@ std::string smallText(const fs::path& path) {
 static std::string digestOrDash(const fs::path& path) {
     return fs::exists(path) ? fingerprint(path) : "-";
 }
-static std::string sealPrefix(const fs::path& table) {
+static std::string charsetFingerprint() {
+    // charset.txt is an input the seal must pin: a changed charset silently
+    // invalidates every chain. Absence at seal time stays "-".
+    const fs::path p("charset.txt");
+    return fs::exists(p) ? fingerprint(p) : "-";
+}
+static std::string sealPrefixV1(const fs::path& table) {
     std::string data = "rt-seal-v1\n" + fingerprint(table) + "\n";
     const auto name = table.filename().string();
     auto descriptorEnd = name.find('_');
@@ -108,20 +130,53 @@ static std::string sealPrefix(const fs::path& table) {
     if (descriptorEnd != name.npos) data += "descriptor="+name.substr(0,descriptorEnd)+"\n";
     return data + digestOrDash(table.string() + ".argon2") + '\n';
 }
+static std::string sealPrefix(const fs::path& table) {
+    std::string data = "rt-seal-v2\n" + fingerprint(table) + "\n";
+    const auto name = table.filename().string();
+    auto descriptorEnd = name.find('_');
+    for (int i = 1; i < 4 && descriptorEnd != name.npos; ++i)
+        descriptorEnd = name.find('_',descriptorEnd+1);
+    if (descriptorEnd != name.npos) data += "descriptor="+name.substr(0,descriptorEnd)+"\n";
+    data += "charset=" + charsetFingerprint() + "\n";
+    return data + digestOrDash(table.string() + ".argon2") + '\n';
+}
+static std::string tableSealV1(const fs::path& table) {
+    return sealPrefixV1(table) + digestOrDash(table.string() + ".coverage.bin") + '\n' +
+           digestOrDash(table.string() + ".hashed-coverage.bin") + '\n';
+}
 std::string tableSeal(const fs::path& table) {
     return sealPrefix(table) + digestOrDash(table.string() + ".coverage.bin") + '\n' +
            digestOrDash(table.string() + ".hashed-coverage.bin") + '\n';
+}
+// v1 seals predate the charset pin and must keep verifying.
+static bool matchesSeal(const std::string& recorded, const fs::path& table) {
+    return recorded == tableSeal(table) || recorded == tableSealV1(table);
 }
 void verifySeal(const fs::path& table) { verifySeal(table, false); }
 void verifySeal(const fs::path& table, bool finishTransition) {
     auto path = table.string() + ".integrity";
     if (!fs::exists(path)) return;
-    auto recorded = smallText(path), actual = tableSeal(table);
-    if (recorded == actual) return;
+    auto recorded = smallText(path);
+    if (matchesSeal(recorded, table)) return;
     const auto at = recorded.find("or\n");
-    if (at != std::string::npos && (recorded.substr(0,at) == actual || recorded.substr(at+3) == actual)) {
-        if (finishTransition) atomicText(path, actual);
+    if (at != std::string::npos && (matchesSeal(recorded.substr(0,at), table) ||
+                                    matchesSeal(recorded.substr(at+3), table))) {
+        if (finishTransition) atomicText(path, tableSeal(table));
         return;
+    }
+    // Distinguish the common operational failure: the charset changed between
+    // generation and use, which invalidates every chain in the table.
+    auto actual = tableSeal(table);
+    if (recorded.rfind("rt-seal-v2\n", 0) == 0 && actual.rfind("rt-seal-v2\n", 0) == 0) {
+        auto strip = [](std::string s) {
+            const auto start = s.find("charset=");
+            const auto end = s.find('\n', start);
+            if (start != std::string::npos && end != std::string::npos)
+                s.erase(start, end - start + 1);
+            return s;
+        };
+        if (strip(recorded) == strip(actual))
+            throw std::runtime_error("charset.txt differs from the sealed charset of " + table.string());
     }
     throw std::runtime_error("table or sidecar checksum mismatch: " + table.string());
 }

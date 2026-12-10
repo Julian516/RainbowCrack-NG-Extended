@@ -128,7 +128,7 @@ void CCrackEngine::SearchTableChunk(RainbowChain* pChain, int nRainbowChainLen, 
 {
 	vector<string> vHash;
 	hs.GetLeftHashWithLen(vHash, CChainWalkContext::GetHashLen());
-	printf("searching for %lu hash%s...\n", vHash.size(),
+	printf("searching for %zu hash%s...\n", vHash.size(),
 		vHash.size() > 1 ? "es" : "");
 
 	// Nothing left for this table: hs is never touched inside the workers, so
@@ -157,11 +157,18 @@ void CCrackEngine::SearchTableChunk(RainbowChain* pChain, int nRainbowChainLen, 
 
 		for (int nHashIndex : vShard[nTid])
 		{
+			if (StopSignal() != 0)
+				break;
+
 			unsigned char TargetHash[MAX_HASH_LEN];
 			int nHashLen;
-			ParseHash(vHash[nHashIndex], TargetHash, nHashLen);
+			if (!ParseHash(vHash[nHashIndex], TargetHash, nHashLen, sizeof(TargetHash)))
+			{
+				fprintf(stderr, "debug: invalid hash %s\n", vHash[nHashIndex].c_str());
+				continue;
+			}
 			if (nHashLen != CChainWalkContext::GetHashLen())
-				printf("debug: nHashLen mismatch\n");
+				fprintf(stderr, "debug: nHashLen mismatch\n");
 
 			// Request ChainWalk
 			bool fNewlyGenerated;
@@ -179,6 +186,10 @@ void CCrackEngine::SearchTableChunk(RainbowChain* pChain, int nRainbowChainLen, 
 			int nPos;
 			for (nPos = nRainbowChainLen - 2; nPos >= 0; nPos--)
 			{
+				// break lands on NEXT_HASH: the walk loop is the last
+				// statement before the label.
+				if (StopSignal() != 0)
+					break;
 				if (fNewlyGenerated)
 				{
 					CChainWalkContext cwc;
@@ -294,9 +305,9 @@ bool CCrackEngine::SearchRainbowTable(string sPathName, CHashSet& hs)
 	{
 		std::unique_ptr<FILE, decltype(&fclose)> owner(file, fclose);
 		// File length check
-		unsigned int nFileLen = GetFileLen(file);
+		uint64 nFileLen = GetFileLen(file);
 		if (nRainbowChainCount <= 0 || nFileLen % 16 != 0 ||
-			static_cast<unsigned>(nRainbowChainCount) != nFileLen / 16)
+			static_cast<uint64>(nRainbowChainCount) != nFileLen / 16)
 			printf("file length mismatch\n");
 		else
 		{
@@ -414,7 +425,7 @@ bool CCrackEngine::Run(vector<string> vPathName, CHashSet& hs)
 		}
 
 	// Keep one cache per worker for the lifetime of this batch.
-	m_nWorkers = std::max(1, std::min<int>(m_nThreads, hs.GetStatHashTotal()));
+	m_nWorkers = std::max<std::uint64_t>(1, std::min<std::uint64_t>(m_nThreads, hs.GetStatHashTotal()));
 	m_vCws.clear();
 	for (i = 0; i < m_nWorkers; i++)
 		m_vCws.push_back(std::make_unique<CChainWalkSet>());
@@ -423,6 +434,8 @@ bool CCrackEngine::Run(vector<string> vPathName, CHashSet& hs)
 	bool success = true;
 	for (i = 0; i < vPathName.size() && hs.AnyhashLeft(); i++)
 	{
+		if (StopSignal() != 0)
+			break;
 		if (!SearchRainbowTable(vPathName[i], hs)) success = false;
 		printf("\n");
 	}

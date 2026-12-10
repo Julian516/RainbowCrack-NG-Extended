@@ -1,4 +1,5 @@
 #include "Corpus.h"
+#include "CrackEngine.h"
 #include "FileIntegrity.h"
 #include "Public.h"
 #include <algorithm>
@@ -20,7 +21,7 @@ namespace mirage {
 namespace fs = std::filesystem;
 namespace {
 volatile std::sig_atomic_t interrupted = 0;
-void onSignal(int sig) { interrupted = sig; }
+void onSignal(int sig) { interrupted = sig; CCrackEngine::RequestStop(sig); }
 
 std::string checksum(const std::string& data) {
     Digest digest;
@@ -51,6 +52,10 @@ class Results {
     }
     void checkpoint() {
         if (std::fflush(file.get())) throw std::runtime_error("cannot flush results");
+        // Publish data before checksum: the results bytes must reach stable
+        // storage first, otherwise a power loss could leave a state file that
+        // points past durable data.
+        fsync(fileno(file.get()));
         auto data = std::string("rt-corpus-v1\n") + key + "\n" +
             std::to_string(pos.offset) + " " + std::to_string(pos.rows) + " " +
             std::to_string(pos.found) + " " + std::to_string(pos.bytes) + "\n" + digest.hex() + "\n";
@@ -166,7 +171,11 @@ int readCorpus(const std::string& path, const std::vector<std::string>& tables, 
             throw std::runtime_error("invalid length at corpus row " + std::to_string(p.rows+batch.size()+1));
         batch.push_back(std::move(line));
         line.clear();
-        if (batch.size() == run.batchSize) commit();
+        if (batch.size() == run.batchSize) {
+            // An interrupted batch is never committed: resume replays it.
+            try { commit(); }
+            catch (const std::exception&) { if (interrupted) return 128+interrupted; throw; }
+        }
     }
     if (interrupted) return 128+interrupted;
     if (fs::file_size(path) != size) throw std::runtime_error("corpus size changed during processing");

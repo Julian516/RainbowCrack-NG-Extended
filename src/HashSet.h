@@ -8,6 +8,7 @@
 #define _HASHSET_H
 
 #include "Public.h"
+#include <cstdint>
 
 class CHashSet
 {
@@ -30,8 +31,8 @@ public:
 	void SetPlain(string sHash, string sPlain, string sBinary);
 	bool GetPlain(string sHash, string& sPlain, string& sBinary);
 
-	int GetStatHashFound();
-	int GetStatHashTotal();
+	std::uint64_t GetStatHashFound();
+	std::uint64_t GetStatHashTotal();
 };
 
 #endif

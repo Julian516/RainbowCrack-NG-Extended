@@ -39,7 +39,8 @@ uint64 CChainWalkContext::m_nReduceOffset;
 
 //////////////////////////////////////////////////////////////////////
 
-CChainWalkContext::CChainWalkContext(mirage::WorkerCounters* counters) : m_counters(counters)
+CChainWalkContext::CChainWalkContext(mirage::WorkerCounters* counters)
+	: m_counters(counters), m_nIndex(0), m_Plain{0}, m_nPlainLen(0), m_Hash{0}
 {
 }
 
@@ -381,59 +382,14 @@ void CChainWalkContext::IndexToPlain()
 
 	uint64 nIndexOfX = m_nIndex - m_nPlainSpaceUpToX[m_nPlainLen - 1];
 
-#if !defined(_M_X64) && !defined(_M_IX86) && !defined(__i386__) && !defined(__x86_64__)
-	// Slow version
+	// Portable version. The former x86-only inline assembly division was removed:
+	// modern compilers emit a correct division from this loop, and the mixed
+	// "=m"/"m" constraints were fragile with no measurable benefit at -O2.
 	for (i = m_nPlainLen - 1; i >= 0; i--)
 	{
 		m_Plain[i] = m_PlainCharset[nIndexOfX % m_nPlainCharsetLen];
 		nIndexOfX /= m_nPlainCharsetLen;
 	}
-#elif defined(_M_X64) || defined(_M_IX86) || defined(__i386__) || defined(__x86_64__)
-	// Fast version
-	for (i = m_nPlainLen - 1; i >= 0; i--)
-	{
-#ifdef _WIN32
-		if (nIndexOfX < 0x100000000I64)
-			break;
-#else
-		if (nIndexOfX < 0x100000000llu)
-			break;
-#endif
-
-		m_Plain[i] = m_PlainCharset[nIndexOfX % m_nPlainCharsetLen];
-		nIndexOfX /= m_nPlainCharsetLen;
-	}
-	unsigned int nIndexOfX32 = (unsigned int)nIndexOfX;
-	for (; i >= 0; i--)
-	{
-		//m_Plain[i] = m_PlainCharset[nIndexOfX32 % m_nPlainCharsetLen];
-		//nIndexOfX32 /= m_nPlainCharsetLen;
-
-		unsigned int nPlainCharsetLen = m_nPlainCharsetLen;
-		unsigned int nTemp;
-#ifdef _WIN32
-		__asm
-		{
-			mov eax, nIndexOfX32
-			xor edx, edx
-			div nPlainCharsetLen
-			mov nIndexOfX32, eax
-			mov nTemp, edx
-		}
-#else
-		__asm__ __volatile__ (	"mov %2, %%eax;"
-								"xor %%edx, %%edx;"
-								"divl %3;"
-								"mov %%eax, %0;"
-								"mov %%edx, %1;"
-								: "=m"(nIndexOfX32), "=m"(nTemp)
-								: "m"(nIndexOfX32), "m"(nPlainCharsetLen)
-								: "%eax", "%edx"
-							 );
-#endif
-		m_Plain[i] = m_PlainCharset[nTemp];
-	}
-#endif
 }
 
 void CChainWalkContext::PlainToHash()

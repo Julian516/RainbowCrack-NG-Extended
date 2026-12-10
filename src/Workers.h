@@ -1,5 +1,8 @@
 #pragma once
 #include <exception>
+#include <stdexcept>
+#include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -17,6 +20,11 @@ template<class Work> void runWorkers(int count, Work work) {
     try {
         for (int id = 1; id < count; ++id) threads.emplace_back(invoke,id);
         invoke(0);
+    } catch (const std::system_error& e) {
+        // pthread_create typically fails with EAGAIN when RLIMIT_AS leaves no room
+        // for thread stacks: surface the likely cause instead of a bare message.
+        for (auto& thread : threads) thread.join();
+        throw std::runtime_error(std::string("cannot create worker threads (thread stacks count against --memory-limit): ") + e.what());
     } catch (...) {
         for (auto& thread : threads) thread.join();
         throw;
