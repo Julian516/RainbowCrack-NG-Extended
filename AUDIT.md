@@ -8,7 +8,7 @@
 | Périmètre | Arbre de travail de `feature/argon2id-bench` (état capturé avant audit) |
 | Plateforme audité | WSL2 / Ubuntu (GCC 15.2, OpenSSL 3, libargon2) — **prévalidation** |
 | Plateforme cible | Debian 13, Linux x86-64 |
-| Références de versionnage | baseline `948048f` (tag `audit-20261210-baseline`) · correctifs `adfb14c` (tag `audit-20261210-hardened`) sur la branche `audit/prod-hardening-20261210` |
+| Références de versionnage | baseline `948048f` (tag `audit-20261210-baseline`) · correctifs `adfb14c` (tag `audit-20261210-hardened`) · seconde passe `989513d` (tag `audit-20261210-second-pass`) sur la branche `audit/prod-hardening-20261210` |
 
 ## Verdict
 
@@ -164,7 +164,32 @@ Légende : 🔴 bloquant · 🟠 sérieux · 🟡 moyen · 🔵 à documenter ·
 - Toutes les preuves dynamiques ont été exécutées sur la baseline **et** re-exécutées après correctifs.
 - Un correctif proposé (M11) a été révoqué après détection par la suite de déterminisme — les tests existants sont un verrou de régression efficace.
 
-## 8. Synthèse des risques résiduels
+## 8. Seconde passe (2026-12-10, commit `989513d`)
+
+Relecture systématique du diff de durcissement + re-vérifications ciblées. **Trois constats trouvés dans mes propres correctifs** — la seconde passe a rempli son rôle.
+
+### Constats de la seconde passe
+| # | Constat | Statut |
+|---|---|---|
+| S2-1 | **UB de format introduit par M10** : `printf("plaintext found: %d of %d", uint64_t, uint64_t)` (`RainbowCrack.cpp:219`). GCC `-Wformat` est aveugle aux types typedefés (`u_int64_t`) — le défaut était invisible au build standard | **Corrigé** — `%" PRIu64` ; build re-vérifié avec `-Wformat=2` : aucun avertissement de format |
+| S2-2 | `fsync(fileno(...))` non gardé `#ifndef _WIN32` dans `Corpus.cpp` (incohérence de portabilité avec les autres sites fsync) | **Corrigé** |
+| S2-3 | `verifySeal` recalculait l'empreinte complète de la table jusqu'à 3 fois sur le chemin d'erreur et 2 fois pour un seal v1 | **Corrigé** — le seal de la version enregistrée est calculé une seule fois |
+
+### Re-vérifications exécutées (toutes sur le code final)
+- **ASAN après correctifs** (le trou de la première passe) : 6 charges 8 threads, 2 algorithmes, argon2bench 256 MiB → **zéro rapport**
+- **TSAN du chemin d'arrêt coopératif** (code neuf) : `rcrack -l` + SIGINT → **exit 130** ; corpus + SIGINT → **exit 130**, checkpoint resumable, reprise complète (301 lignes) ; **zéro rapport TSAN**
+- **Fenêtre de crash du seal v1→v2** (simulation déterministe de l'état dual `before or after`) : accepté par `rcrack`, **collapsé en seal unique** par `rtgen --resume` ✅
+- **Matrice adversariale 10/10** : charset.txt absent, contention de verrou (« cannot lock », exit 1), intégrité tronquée, table vide, hash impair, ligne corpus surdimensionnée, `--argon2-m` < 8×lanes, `--memory-limit` sous l'empreinte, sidecar `.argon2` corrompu, nombre d'enregistrements incohérent — tous rejetés avec une **erreur explicite** et un code de sortie ≠ 0
+- **Coût fsync** : tri 64 Mo/8 blocs checkpointés (8 fsyncs) : 1 s vs 1 s sans — **surcoût non mesurable** en résolution sub-seconde sur stockage local ; à surveiller sur NFS (aller-retour serveur par bloc)
+- **Batterie complète re-jouée** : 4 suites ✅ · UBSAN ✅ · matrice de déterminisme 1→64 threads ✅ · SIGKILL/`--resume` (rtgen 2048/4000, rtsort 2 blocs, rcrack CSV) ✅
+
+### Leçon de méthode
+S2-1 est une régression auto-introduite que ni le build standard ni les suites n'ont attrapée (comportement correct sur x86-64 LP64 par accident d'ABI). Toute passe de durcissement doit inclure : relecture du diff, `-Wformat=2`, et re-exécution des sanitizers **après** les correctifs — désormais tous systématisés ci-dessus.
+
+### Verdict révisé
+Inchangé sur le fond : **prévalidation WSL OK**, verdict « prêt pour les campagnes » réservé au nœud Debian 13/Slurm (NFS réel). La seconde passe retire 3 défauts (1 UB réel) et étend la couverture de preuves (ASAN post-correctifs, arrêt coopératif, fenêtre de crash de seal, matrice adversariale).
+
+## 9. Synthèse des risques résiduels
 
 | Risque | Gravité | Condition |
 |---|---|---|
