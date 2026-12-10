@@ -15,6 +15,7 @@
 #include <cstring>
 #include <ctype.h>
 #include <openssl/rand.h>
+#include <openssl/sha.h>
 #ifdef _WIN32
 	#pragma comment(lib, "libeay32.lib")
 #endif
@@ -31,6 +32,7 @@ int CChainWalkContext::m_nPlainLenMin;
 int CChainWalkContext::m_nPlainLenMax;
 string CChainWalkContext::m_sPlainCharsetName;
 string CChainWalkContext::m_sPlainCharsetContent;
+string CChainWalkContext::m_sPlainCharsetFingerprint;
 uint64 CChainWalkContext::m_nPlainSpaceUpToX[MAX_PLAIN_LEN + 1];
 uint64 CChainWalkContext::m_nPlainSpaceTotal;
 
@@ -50,6 +52,7 @@ CChainWalkContext::~CChainWalkContext()
 
 bool CChainWalkContext::LoadCharset(string sName)
 {
+	m_sPlainCharsetFingerprint = "";
 	if (sName == "byte")
 	{
 		int i;
@@ -58,6 +61,10 @@ bool CChainWalkContext::LoadCharset(string sName)
 		m_nPlainCharsetLen = 256;
 		m_sPlainCharsetName = sName;
 		m_sPlainCharsetContent = "0x00, 0x01, ... 0xff";
+		unsigned char digest[SHA256_DIGEST_LENGTH];
+		if (!SHA256(m_PlainCharset, m_nPlainCharsetLen, digest))
+			return false;
+		m_sPlainCharsetFingerprint = HexToStr(digest, SHA256_DIGEST_LENGTH);
 		return true;
 	}
 
@@ -123,6 +130,10 @@ bool CChainWalkContext::LoadCharset(string sName)
 					memcpy(m_PlainCharset, sCharsetContent.c_str(), m_nPlainCharsetLen);
 					m_sPlainCharsetName = sCharsetName;
 					m_sPlainCharsetContent = sCharsetContent;
+					unsigned char digest[SHA256_DIGEST_LENGTH];
+					if (!SHA256(m_PlainCharset, m_nPlainCharsetLen, digest))
+						return false;
+					m_sPlainCharsetFingerprint = HexToStr(digest, SHA256_DIGEST_LENGTH);
 					return true;
 				}
 			}
@@ -297,6 +308,11 @@ string CChainWalkContext::GetPlainCharsetName()
 string CChainWalkContext::GetPlainCharsetContent()
 {
 	return m_sPlainCharsetContent;
+}
+
+string CChainWalkContext::GetPlainCharsetFingerprint()
+{
+	return m_sPlainCharsetFingerprint;
 }
 
 int CChainWalkContext::GetPlainLenMin()

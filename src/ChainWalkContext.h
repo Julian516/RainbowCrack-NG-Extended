@@ -29,6 +29,7 @@ private:
 	static int m_nPlainLenMax;									// Configuration
 	static string m_sPlainCharsetName;
 	static string m_sPlainCharsetContent;
+	static string m_sPlainCharsetFingerprint;			// SHA-256 of the bytes actually loaded
 	static uint64 m_nPlainSpaceUpToX[MAX_PLAIN_LEN + 1];		// Performance consideration
 	static uint64 m_nPlainSpaceTotal;							// Performance consideration
 
@@ -54,6 +55,7 @@ public:
 	static int GetHashLen();
 	static string GetPlainCharsetName();
 	static string GetPlainCharsetContent();
+	static string GetPlainCharsetFingerprint();
 	static int GetPlainLenMin();
 	static int GetPlainLenMax();
 	static uint64 GetPlainSpaceTotal();

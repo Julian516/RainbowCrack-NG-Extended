@@ -368,6 +368,57 @@ void largeCorpus() {
     run("rcrack",{"--check-corpus","short.txt"},false);
     run("rcrack",{"--check-corpus","short.txt","--results","short.txt"},false);
 }
+// The two false acceptances of the third pass: a forged suffix colliding with
+// --start-chain, and a charset changed while generation was running. Both must
+// be refused on resume, for a complete table and for a partial prefix.
+void generationIdentity() {
+    auto starts = [](const std::string& p, int n) {
+        auto b = read(p);
+        std::vector<std::uint64_t> s;
+        for (int i = 0; i < n; ++i) {
+            std::uint64_t v;
+            std::memcpy(&v, b.data() + static_cast<size_t>(i) * 16, 8);
+            s.push_back(v);
+        }
+        return s;
+    };
+
+    // Case 1: suffix "pilot.start3" (range 0) and "--start-chain 3" designate
+    // the same file. Resuming it as range 3 must be refused, never accepted.
+    run("rtgen",{"sha256","numeric","1","1","0","2","3","pilot.start3"});
+    const std::string table = "sha256_numeric#1-1_0_2x3_pilot.start3.rt";
+    run("rtgen",{"sha256","numeric","1","1","0","2","3","pilot","--start-chain","3","--resume"},false);
+    run("rtgen",{"sha256","numeric","1","1","0","2","3","pilotref","--start-chain","3"});
+    const std::string ref = "sha256_numeric#1-1_0_2x3_pilotref.start3.rt";
+    require(starts(table,3) == std::vector<std::uint64_t>{8,5,2} &&
+            starts(ref,3) == std::vector<std::uint64_t>{9,6,3},"range fixtures");
+    // Partial prefix of the same table must refuse too.
+    fs::resize_file(table,2*16);
+    fs::remove(table+".integrity");
+    run("rtgen",{"sha256","numeric","1","1","0","2","3","pilot","--start-chain","3","--resume"},false);
+
+    // Case 2: swap the alphabet while generation is running. The run seals a
+    // manifest, so a resume must detect that the recorded alphabet (captured
+    // before the first write) differs from the one loaded now.
+    auto savedCharset = read("charset.txt");
+    auto child = launch("rtgen",{"argon2idm4t2p1","numeric","1","4","0","24","48","alpha",
+                                 "--metrics-file","metrics.prom","--quiet"});
+    auto deadline = Clock::now()+std::chrono::seconds(10);
+    while (!fs::exists("metrics.prom") && Clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    require(fs::exists("metrics.prom"),"generation did not start");
+    write("charset.txt","numeric = [9876543210]\n");
+    require(finish(child)==0,"generation completed");
+    const std::string atable = "argon2idm4t2p1_numeric#1-4_0_24x48_alpha.rt";
+    run("rtgen",{"argon2idm4t2p1","numeric","1","4","0","24","48","alpha","--resume"},false);
+    // Partial prefix of the same table must refuse too.
+    fs::resize_file(atable,2*16);
+    fs::remove(atable+".integrity");
+    run("rtgen",{"argon2idm4t2p1","numeric","1","4","0","24","48","alpha","--resume"},false);
+    write("charset.txt",savedCharset);
+    std::cout << "OK generation identity: range collision and alphabet change refused, complete and partial\n";
+}
+
 void largeReferenceCorpus() {
     constexpr unsigned rows = 2000000;
     constexpr unsigned spacing = rows / 10;
@@ -424,7 +475,7 @@ int main(int argc,char** argv) {
                 multiTableReferences();
             }
             sorting(benchmark);
-            if (!benchmark) largeCorpus();
+            if (!benchmark) { largeCorpus(); generationIdentity(); }
         }
         fs::current_path(original);
         fs::remove_all(directory);

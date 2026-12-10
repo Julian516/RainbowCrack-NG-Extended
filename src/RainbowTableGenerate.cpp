@@ -55,7 +55,7 @@ bool safeMetricsPath(const std::string& path, const std::string& table) {
 	namespace fs = std::filesystem;
 	auto output = fs::weakly_canonical(fs::absolute(path));
 	if (fs::exists(output) && !fs::is_regular_file(output)) return false;
-	for (const std::string& name : {table, table + ".coverage.bin", table + ".hashed-coverage.bin", table + ".argon2", table + ".integrity", table + ".lock", std::string("charset.txt")}) {
+	for (const std::string& name : {table, table + ".coverage.bin", table + ".hashed-coverage.bin", table + ".argon2", table + ".integrity", table + ".params", table + ".lock", std::string("charset.txt")}) {
 		auto reserved = fs::weakly_canonical(fs::absolute(name));
 #ifdef _WIN32
 		if (CompareStringOrdinal(output.c_str(), -1, reserved.c_str(), -1, TRUE) == CSTR_EQUAL) return false;
@@ -158,30 +158,6 @@ static bool Bench(string sHashRoutineName, string sCharsetName, int nPlainLenMin
 	report.counters["reductions"] = repetitions;
 	return true;
 }
-
-static uint64_t deterministicStart(
-	uint64_t chainId,
-	uint64_t seed,
-	uint64_t space
-) {
-	if (space == 1 && chainId == 0) return 0;
-	if (space == 0 || chainId >= space)
-		throw std::out_of_range("Invalid chain index");
-
-	uint64_t offset = seed % space;
-	uint64_t stride = (seed % (space - 1)) + 1;
-
-	while (std::gcd(stride, space) != 1) {
-		stride = stride % (space - 1) + 1;
-	}
-
-	return static_cast<uint64_t>(
-		(static_cast<__uint128_t>(chainId) * stride
-			+ offset) % space
-		);
-}
-
-
 
 static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 {
@@ -383,12 +359,16 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 
 	report.protect(szFileName);
 	report.protect(std::string(szFileName) + ".integrity");
+	report.protect(std::string(szFileName) + ".params");
 	report.protect(std::string(szFileName) + ".coverage.bin");
 	report.protect(std::string(szFileName) + ".hashed-coverage.bin");
 	report.protect(std::string(szFileName) + ".argon2");
 	report.protect(metrics.file);
 	report.protect(std::string(szFileName)+".lock");
 	mirage::FileLock tableLock(std::string(szFileName)+".lock");
+	// The alphabet actually loaded is the identity that must survive a resume:
+	// a charset.txt edited during generation must never certify a foreign table.
+	const std::string loadedCharsetFp = CChainWalkContext::GetPlainCharsetFingerprint();
 	FILE* file = fopen(szFileName, "r+b");
 	if (!file && errno != ENOENT) {
 		perror(szFileName);
@@ -415,7 +395,20 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 	const bool complete = existing == nRainbowChainCount;
 	const bool sealed = std::filesystem::exists(std::string(szFileName) + ".integrity");
 	if (!file && sealed) throw std::runtime_error("sealed table is missing");
-	if (complete && sealed) mirage::verifySeal(szFileName, report.resume);
+	// The recorded range and alphabet are the table identity. Two invocations that
+	// designate the same file (e.g. suffix "pilot.start3" vs --start-chain 3) must
+	// either agree on the range or refuse explicitly.
+	std::string paramsStart, paramsCharset;
+	const bool haveParams = mirage::readParams(szFileName, paramsStart, paramsCharset);
+	if (haveParams) {
+		if (paramsStart != std::to_string(startChain))
+			throw std::runtime_error("table " + std::string(szFileName) + " was generated for start-chain " +
+			                         paramsStart + ", not " + std::to_string(startChain));
+		if (paramsCharset != loadedCharsetFp)
+			throw std::runtime_error("charset.txt changed since generation started; the table alphabet no "
+			                         "longer matches the loaded charset");
+	}
+	if (complete && sealed) mirage::verifySeal(szFileName, report.resume, loadedCharsetFp);
 	const bool replayComplete = report.resume && (!sealed ||
 		(coverageEnabled && (!std::filesystem::exists(std::string(szFileName) + ".hashed-coverage.bin") ||
 		                     !std::filesystem::exists(std::string(szFileName) + ".coverage.bin"))));
@@ -443,6 +436,9 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 		else mirage::recordProfile(szFileName, sHashRoutineName, *profile);
 	}
 	if (!file) {
+		// Persist the identity before the first table write: the range and the
+		// alphabet actually loaded, independently of the user-controlled suffix.
+		mirage::writeParams(szFileName, startChain, loadedCharsetFp);
 		file = fopen(szFileName, "w+bx");
 		tableOwner.reset(file);
 		if (!file || setvbuf(file, nullptr, _IONBF, 0) != 0) {
@@ -483,6 +479,10 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 	};
 	if (complete && !replayComplete)
 	{
+		// Ground truth of the generated range lives in the records themselves:
+		// a forged suffix must not make a range-0 table pass as range 3.
+		mirage::verifyStarts(szFileName, startChain, space);
+		if (!haveParams) mirage::writeParams(szFileName, startChain, loadedCharsetFp);
 		mirage::verifyRecords(szFileName,false,space);
 		mirage::BitmapCounts counts;
 		mirage::verifyBitmaps(szFileName,space,coverageEnabled ? &counts : nullptr);
@@ -544,7 +544,7 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 				printf("\rvalidating chain %d/%d", i, existing);
 			ChainRecord record{};
 			if (fread(&record,sizeof(record),1,file) != 1 ||
-			    record.start != deterministicStart(startChain+i,20261118ULL,space))
+			    record.start != mirage::deterministicStart(startChain+i,mirage::generationSeed,space))
 				throw std::runtime_error("invalid start in generation checkpoint");
 			check.SetIndex(record.start);
 			for (int pos = 0; pos < nRainbowChainLen-1; ++pos) {
@@ -563,6 +563,9 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 		}
 		printf("\rvalidating chain %d/%d\n", existing, existing);
 		if (seekTable(file,std::int64_t(existing)*16,SEEK_SET)) throw std::runtime_error("cannot seek to checkpoint");
+		// The re-walk above reproduced every recorded endpoint with the loaded
+		// charset, so the identity can now be persisted for future resumes.
+		if (!haveParams) mirage::writeParams(szFileName, startChain, loadedCharsetFp);
 	}
 
 	printf("generating with %d threads...\n", threadCount);
@@ -592,13 +595,11 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 					break;
 				if (counters) counters->started.add();
 
-				constexpr uint64_t SEED = 20261118ULL;
-
 				const uint64_t chainId = startChain + static_cast<uint64_t>(base) + slot;
 
-				const uint64_t start = deterministicStart(
+				const uint64_t start = mirage::deterministicStart(
 					chainId,
-					SEED,
+					mirage::generationSeed,
 					CChainWalkContext::GetPlainSpaceTotal()
 				);
 
@@ -703,7 +704,7 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 
 	if (fclose(tableOwner.release()) != 0) { perror("table close"); return 1; }
 	if (int sig = stopSignal.load(std::memory_order_relaxed)) return 128 + sig;
-	if (sealed && !complete) mirage::verifySeal(szFileName);
+	if (sealed && !complete) mirage::verifySeal(szFileName, false, loadedCharsetFp);
 	// Compute and save coverage statistics
 	if (coverageEnabled)
 	{
@@ -759,7 +760,7 @@ static int generate(int argc, char* argv[], mirage::RunMetrics& report)
 
 	if (int sig = stopSignal.load(std::memory_order_relaxed)) return 128 + sig;
 	mirage::verifyBitmaps(szFileName,space);
-	mirage::sealTable(szFileName);
+	mirage::sealTable(szFileName, startChain, loadedCharsetFp);
 	if (telemetry) telemetry->success();
 	return 0;
 }

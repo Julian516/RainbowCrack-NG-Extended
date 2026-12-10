@@ -5,6 +5,8 @@
 #include <bitset>
 #include <fstream>
 #include <memory>
+#include <numeric>
+#include <sstream>
 #include <stdexcept>
 #ifdef _WIN32
 #include <windows.h>
@@ -114,6 +116,14 @@ std::string smallText(const fs::path& path) {
 static std::string digestOrDash(const fs::path& path) {
     return fs::exists(path) ? fingerprint(path) : "-";
 }
+static std::string descriptorOf(const fs::path& table) {
+    const auto name = table.filename().string();
+    auto descriptorEnd = name.find('_');
+    for (int i = 1; i < 4 && descriptorEnd != name.npos; ++i)
+        descriptorEnd = name.find('_',descriptorEnd+1);
+    // The suffix is a user label; the preceding four fields determine table semantics.
+    return descriptorEnd != name.npos ? name.substr(0,descriptorEnd) : std::string{};
+}
 static std::string charsetFingerprint() {
     // charset.txt is an input the seal must pin: a changed charset silently
     // invalidates every chain. Absence at seal time stays "-".
@@ -122,22 +132,24 @@ static std::string charsetFingerprint() {
 }
 static std::string sealPrefixV1(const fs::path& table) {
     std::string data = "rt-seal-v1\n" + fingerprint(table) + "\n";
-    const auto name = table.filename().string();
-    auto descriptorEnd = name.find('_');
-    for (int i = 1; i < 4 && descriptorEnd != name.npos; ++i)
-        descriptorEnd = name.find('_',descriptorEnd+1);
-    // The suffix is a user label; the preceding four fields determine table semantics.
-    if (descriptorEnd != name.npos) data += "descriptor="+name.substr(0,descriptorEnd)+"\n";
+    const auto descriptor = descriptorOf(table);
+    if (!descriptor.empty()) data += "descriptor="+descriptor+"\n";
     return data + digestOrDash(table.string() + ".argon2") + '\n';
 }
 static std::string sealPrefix(const fs::path& table) {
     std::string data = "rt-seal-v2\n" + fingerprint(table) + "\n";
-    const auto name = table.filename().string();
-    auto descriptorEnd = name.find('_');
-    for (int i = 1; i < 4 && descriptorEnd != name.npos; ++i)
-        descriptorEnd = name.find('_',descriptorEnd+1);
-    if (descriptorEnd != name.npos) data += "descriptor="+name.substr(0,descriptorEnd)+"\n";
+    const auto descriptor = descriptorOf(table);
+    if (!descriptor.empty()) data += "descriptor="+descriptor+"\n";
     data += "charset=" + charsetFingerprint() + "\n";
+    return data + digestOrDash(table.string() + ".argon2") + '\n';
+}
+static std::string sealPrefixV3(const fs::path& table, const std::string& startChain,
+                                const std::string& charsetFingerprint) {
+    std::string data = "rt-seal-v3\n" + fingerprint(table) + "\n";
+    const auto descriptor = descriptorOf(table);
+    if (!descriptor.empty()) data += "descriptor="+descriptor+"\n";
+    data += "start=" + startChain + "\n";
+    data += "charset=" + charsetFingerprint + "\n";
     return data + digestOrDash(table.string() + ".argon2") + '\n';
 }
 static std::string tableSealV1(const fs::path& table) {
@@ -148,39 +160,115 @@ std::string tableSeal(const fs::path& table) {
     return sealPrefix(table) + digestOrDash(table.string() + ".coverage.bin") + '\n' +
            digestOrDash(table.string() + ".hashed-coverage.bin") + '\n';
 }
+static std::string tableSealV3(const fs::path& table, const std::string& startChain,
+                               const std::string& charsetFingerprint) {
+    return sealPrefixV3(table, startChain, charsetFingerprint) +
+           digestOrDash(table.string() + ".coverage.bin") + '\n' +
+           digestOrDash(table.string() + ".hashed-coverage.bin") + '\n';
+}
 // v1 seals predate the charset pin and must keep verifying.
-void verifySeal(const fs::path& table) { verifySeal(table, false); }
-void verifySeal(const fs::path& table, bool finishTransition) {
+void verifySeal(const fs::path& table) { verifySeal(table, false, {}); }
+void verifySeal(const fs::path& table, bool finishTransition) { verifySeal(table, finishTransition, {}); }
+void verifySeal(const fs::path& table, bool finishTransition, const std::string& loadedCharsetFingerprint) {
     auto path = table.string() + ".integrity";
     if (!fs::exists(path)) return;
     auto recorded = smallText(path);
     // Compute only the seal for the recorded version: hashing the whole table
     // once per candidate was wasteful for large v1 tables.
-    const bool v2 = recorded.rfind("rt-seal-v2\n", 0) == 0;
-    const auto actual = v2 ? tableSeal(table) : tableSealV1(table);
+    std::string actual;
+    if (recorded.rfind("rt-seal-v3\n", 0) == 0) {
+        std::string start, charset;
+        if (!readParams(table, start, charset))
+            throw std::runtime_error("generation parameters missing for " + table.string());
+        // The reader walks with the alphabet it just loaded: it must match the
+        // alphabet recorded before the first write, whatever charset.txt says now.
+        if (!loadedCharsetFingerprint.empty() && charset != loadedCharsetFingerprint)
+            throw std::runtime_error("charset.txt differs from the sealed charset of " + table.string());
+        actual = tableSealV3(table, start, charset);
+    } else if (recorded.rfind("rt-seal-v2\n", 0) == 0) {
+        actual = tableSeal(table);
+    } else {
+        actual = tableSealV1(table);
+    }
     if (recorded == actual) return;
     const auto at = recorded.find("or\n");
     if (at != std::string::npos && (recorded.substr(0,at) == actual ||
                                     recorded.substr(at+3) == actual)) {
-        if (finishTransition) atomicText(path, tableSeal(table));
+        if (finishTransition) atomicText(path, actual);
         return;
     }
     // Distinguish the common operational failure: the charset changed between
     // generation and use, which invalidates every chain in the table.
-    if (v2) {
-        auto strip = [](std::string s) {
-            const auto start = s.find("charset=");
+    auto strip = [](std::string s) {
+        for (const char* key : {"charset=", "start="}) {
+            const auto start = s.find(key);
             const auto end = s.find('\n', start);
             if (start != std::string::npos && end != std::string::npos)
                 s.erase(start, end - start + 1);
-            return s;
-        };
-        if (strip(recorded) == strip(actual))
-            throw std::runtime_error("charset.txt differs from the sealed charset of " + table.string());
-    }
+        }
+        return s;
+    };
+    if (strip(recorded) == strip(actual))
+        throw std::runtime_error("charset.txt differs from the sealed charset of " + table.string());
     throw std::runtime_error("table or sidecar checksum mismatch: " + table.string());
 }
 void sealTable(const fs::path& table) { atomicText(table.string()+".integrity",tableSeal(table)); }
+void sealTable(const fs::path& table, std::uint64_t startChain, const std::string& charsetFingerprint) {
+    atomicText(table.string()+".integrity",
+               tableSealV3(table, std::to_string(startChain), charsetFingerprint));
+}
+
+void writeParams(const fs::path& table, std::uint64_t startChain, const std::string& charsetFingerprint) {
+    atomicText(table.string()+".params", std::string(paramsHeader) + "\nstart=" +
+               std::to_string(startChain) + "\ncharset=" + charsetFingerprint + "\n");
+}
+bool readParams(const fs::path& table, std::string& startChain, std::string& charsetFingerprint) {
+    auto path = table.string() + ".params";
+    if (!fs::exists(path)) return false;
+    auto data = smallText(path);
+    std::istringstream lines(data);
+    std::string line;
+    if (!std::getline(lines, line) || line != paramsHeader)
+        throw std::runtime_error("invalid generation parameters: " + path);
+    bool hasStart = false, hasCharset = false;
+    while (std::getline(lines, line)) {
+        if (line.rfind("start=", 0) == 0) { startChain = line.substr(6); hasStart = true; }
+        else if (line.rfind("charset=", 0) == 0) { charsetFingerprint = line.substr(8); hasCharset = true; }
+    }
+    if (!hasStart || !hasCharset)
+        throw std::runtime_error("invalid generation parameters: " + path);
+    return true;
+}
+
+std::uint64_t deterministicStart(std::uint64_t chainId, std::uint64_t seed, std::uint64_t space) {
+    if (space == 1 && chainId == 0) return 0;
+    if (space == 0 || chainId >= space)
+        throw std::out_of_range("Invalid chain index");
+
+    std::uint64_t offset = seed % space;
+    std::uint64_t stride = (seed % (space - 1)) + 1;
+
+    while (std::gcd(stride, space) != 1) {
+        stride = stride % (space - 1) + 1;
+    }
+
+    return static_cast<std::uint64_t>(
+        (static_cast<__uint128_t>(chainId) * stride + offset) % space);
+}
+
+void verifyStarts(const fs::path& table, std::uint64_t startChain, std::uint64_t space) {
+    std::ifstream in(table, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot read table " + table.string());
+    RainbowChain record{};
+    std::uint64_t i = 0;
+    while (in.read(reinterpret_cast<char*>(&record), sizeof(record))) {
+        if (record.nIndexS != deterministicStart(startChain + i, generationSeed, space))
+            throw std::runtime_error("table range does not match start-chain " +
+                                     std::to_string(startChain) + " (record " + std::to_string(i) + ")");
+        ++i;
+    }
+    if (!in.eof()) throw std::runtime_error("incomplete table read: " + table.string());
+}
 
 void publishCoverage(const fs::path& table, std::string_view visited, std::string_view hashed,
                      bool extendingSeal) {
