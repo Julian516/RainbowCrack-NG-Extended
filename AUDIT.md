@@ -10,7 +10,11 @@
 | Plateforme cible | Debian 13, Linux x86-64 |
 | Références de versionnage | baseline `948048f` (tag `audit-20261210-baseline`) · correctifs `adfb14c` (tag `audit-20261210-hardened`) · seconde passe `989513d` (tag `audit-20261210-second-pass`) sur la branche `audit/prod-hardening-20261210` |
 
-## Verdict
+## Verdict actuel — troisième passe du 10 décembre 2026
+
+**Feu rouge pour les campagnes de production MIRAGE sur `a096cb0`.** Deux essais sur des tables synthétiques montrent que `rtgen --resume` peut accepter une table qui ne correspond ni à l’alphabet revendiqué dans son manifeste, dans un cas, ni à la plage demandée, dans l’autre. Les suites nominales réussissent. La durabilité locale annoncée en M2 reste incomplète et la recette Debian/Slurm/NFS reste à faire. Les observations, critères de fermeture et commandes figurent en [§10](#troisieme-passe).
+
+## Verdict historique des deux premières passes
 
 **Prévalidation WSL : OK sous conditions** — aucun défaut mémoire ou de concurrence détecté sur les chemins exercés ; déterminisme vérifié de 1 à 64 threads ; reprise après SIGKILL exacte ; erreurs explicites sur entrées corrompues et mémoire insuffisante.
 
@@ -84,15 +88,15 @@ Légende : 🔴 bloquant · 🟠 sérieux · 🟡 moyen · 🔵 à documenter ·
 | B3 | `__uint128_t` (extension GCC/Clang) dans `deterministicStart` | 🔵 **Hors périmètre Linux** — documenté : build MSVC cassé par conception, plateforme cible Linux/GCC/Clang uniquement |
 | B4 | Revalidation du checkpoint `O(existing × chainLen)` à chaque `--resume` partiel, sans progression visible | **Corrigé partiellement (c)** — affichage de progression ajouté ; la table complète+scellée garde son chemin sans ré-hashage. **Option (b) restante** : checksums par bloc (modèle `rtsort`) pour éviter le re-walk des gros préfixes Argon2id 256 MiB — recommandé si les interruptions de longues générations deviennent fréquentes |
 | B5 | Asm inline `divl` x86 à contraintes `"=m"`/`"m"` fragiles dans `IndexToPlain` | **Corrigé** — asm supprimé, boucle portable. Benchmarks avant/après statistiquement identiques (±4 %, dans le bruit WSL) : l'asm n'apportait rien à -O2 |
-| B6 | `rcrack` sans coopération SIGINT/SIGTERM (cracking multi-heures tué net, stats perdues) | **Corrigé** — drapeau atomique posé par le handler, consulté entre tables et entre positions dans les workers ; exit `128+sig` ; en mode corpus, un batch interrompu n'est jamais commité (rejouable au `--resume`) |
+| B6 | Arrêt coopératif de `rcrack` | **Partiel (§10).** Le dernier lot incomplet peut renvoyer le code générique 1 après interruption. |
 
 ### Sérieux
 | # | Constat | Statut |
 |---|---|---|
 | S1 | `GetFileLen` en `unsigned int` (plafond 4 Go) | **Corrigé** — 64 bits (`ftello`), `CMemoryPool::Allocate` aligné |
 | S2 | Verrou Windows `_SH_DENYWR` ≠ POSIX `LOCK_EX` | 🔵 Hors périmètre (documenté) |
-| S3 | `charset.txt` non verrouillé par le seal : changement de charset entre sessions → corruption sémantique silencieuse | **Corrigé** — seal **v2** avec empreinte du charset ; seals v1 toujours acceptés (rétro-compatibilité vérifiée) ; message d'erreur dédié « charset.txt differs from the sealed charset » |
-| S4 | Replay de couverture non déclenché si seul `.coverage.bin` manque | **Corrigé** |
+| S3 | Identité du charset | **Partiel (§10).** Le manifeste v2 détecte un changement après publication. Un changement pendant la génération peut être certifié à tort. |
+| S4 | Reconstruction si seul `.coverage.bin` manque | **Partiel (§10).** Une table dont le manifeste exige déjà ce bitmap est rejetée avant sa reconstruction. |
 | S5/S6 | `%lu` sur `u_int64_t`/`size_t` | 🔵 UB seulement ILP32/Win64 — OK sur Linux LP64 (documenté) |
 | S7 | Compteurs de génération remplis seulement avec `--metrics-json` | **Corrigé** — remplissage inconditionnel (coût négligeable) |
 | S8 | `GetAvailPhysMemorySize` 32 bits sur Windows | 🔵 Hors périmètre (documenté) |
@@ -101,7 +105,7 @@ Légende : 🔴 bloquant · 🟠 sérieux · 🟡 moyen · 🔵 à documenter ·
 | # | Constat | Statut |
 |---|---|---|
 | M1 | `std::signal` portable vs `sigaction` | 🔵 Documenté — glibc a la sémantique BSD (handler persistant) ; `sigaction` recommandé pour la portabilité |
-| M2 | Pas de `fsync` avant publication des checksums | **Corrigé** — `fsync` des fichiers de données avant publication + `fsync` du répertoire parent après renommage ; résultats corpus fsyncés avant checkpoint. Garantie = crash-safety (SIGKILL) **et** coupure de courant sur stockage local ; sous NFS, la durabilité dépend du commit serveur (voir §7.1) |
+| M2 | Durabilité des données et de leurs manifestes | **Ouvert (§10).** Les fichiers temporaires de métadonnées sont synchronisés sous Linux. Plusieurs chemins de données et erreurs de synchronisation empêchent de garantir la publication après coupure. |
 | M3 | `verifySeal` cherche `"or\n"` naïvement | 🔵 Documenté — seul un nom de fichier contenant un retour ligne (pathologique) peut tricher ; à traiter dans un format v3 si besoin |
 | M4 | `HashLM` mute son entrée (padding 7 octets) | 🔵 Documenté — routine legacy, contrat à connaître |
 | M5 | `CHashSet` en O(N²) | 🔵 Documenté — borné par la taille de batch du corpus ; à indexer (`unordered_map`) si les batchs dépassent ~100 k lignes |
@@ -140,7 +144,7 @@ Légende : 🔴 bloquant · 🟠 sérieux · 🟡 moyen · 🔵 à documenter ·
 1. **Budget mémoire Argon2id** : le profil 256 MiB × threads doit tenir dans 8 Go moins l'empreinte du système : ~24 threads théoriques, ~20 prudents ; le profil 4 MiB permet ~1500 threads (bornés par la CLI à 64). `--memory-limit` doit couvrir `threads × profil` **plus les piles (threads × 8 MiB) et les blocs de tri** (voir N1).
 2. **Génération répartie** : pas de support distribué ; sur 7 workers, générer des plages disjointes avec `--start-chain N` + suffixe distinct, puis `rtsort` par machine. Le seed fixe (20261118) garantit des plages déterministes et rejouables.
 3. **Interruption propre** : utiliser SIGINT/SIGTERM (exit 128+sig, reprise exacte) plutôt que SIGKILL ; pour `rtsort`, lancer directement avec `--resume` pour bénéficier des checkpoints par bloc.
-4. **NFS** : partager les tables en lecture seule depuis le master ; écrire les sorties sur disque local puis publier (renommages atomiques). Valider sur le nœud réel : `flock` sur NFS dépend du serveur (NFSv4 ok, montages anciens à tester), et la durabilité des `fsync`/renommages exige le commit serveur.
+4. **NFS**. Si les sorties sont calculées sur SSD local, copier dans un emplacement temporaire sur le montage de destination, vérifier et synchroniser les données, puis publier dans ce même montage. Vérifier l’exclusion entre deux clients et la persistance sur le serveur de production. [rename(2)](https://man7.org/linux/man-pages/man2/rename.2.html)
 5. **Déploiement** : compiler avec `-O3 -std=c++17`, OpenSSL 3 et libargon2 ≥ 20190702 (version 19 verrouillée par `static_assert`). Le Makefile corrigé supporte `CXXFLAGS`/`LDFLAGS` custom.
 
 ## 6. Reste-à-faire recommandé (non bloquant pour la prévalidation)
@@ -156,7 +160,7 @@ Légende : 🔴 bloquant · 🟠 sérieux · 🟡 moyen · 🔵 à documenter ·
 ### 7.1 Analyse statique NFS
 - Verrous : `flock(LOCK_EX|LOCK_NB)` sur `<table>.lock` (POSIX, relâché à la mort du process) — fiable sur NFSv4, dépendant du serveur sur NFSv2/3 avec `lockd` ancien.
 - Publication : renommages atomiques (`rename`, `MoveFileEx` sur Windows) et création exclusive (`wx`/`O_EXCL`) — sémantique POSIX correcte, à valider sur le serveur NFS réel.
-- Durabilité : `fsync` locaux effectués (après correctif M2) ; sur NFS, la garantie après coupure dépend du commit du serveur — non testable en WSL.
+- Durabilité : la passe 3 rouvre M2, y compris sur disque local. La qualification NFS doit aussi couvrir le stockage du serveur.
 - Chemins : `weakly_canonical`/`equivalent` utilisés pour comparer les chemins — pas d'ambiguïté de montage attendue.
 
 ### 7.2 Méthodologie
@@ -197,4 +201,106 @@ Inchangé sur le fond : **prévalidation WSL OK**, verdict « prêt pour les cam
 | Sel Argon2id fixe | Informationnelle | Limitation fonctionnelle assumée (§4.1) |
 | Reprise NFS non validée | Moyenne | À valider sur le nœud Debian/Slurm avant les campagnes (§7.1) |
 | Re-walk de reprise des gros préfixes Argon2id | Faible | Coût opérationnel sur reprise partielle (B4) |
-| Durabilité après coupure de courant sur NFS | Faible-Moyenne | Sel la garantie du stockage de production (§7.1) |
+| Durabilité après coupure de courant, disque local et NFS | Élevée si exigée par la campagne | M2 reste ouvert (§10). |
+
+<a id="troisieme-passe"></a>
+
+## 10. Troisième passe indépendante — 10 décembre 2026
+
+Branche locale `audit/prod-hardening-20261210`, HEAD `a096cb0`, dernier changement de code `989513d`, baseline `948048f`. Arbre propre au début. Aucune tête de ce nom annoncée par `origin` lors du contrôle. Les essais ont utilisé une extraction Git du commit. Aucun test versionné n’a changé depuis la baseline sur cette branche.
+
+### Résultats de cette passe
+
+| Contrôle | Observation |
+|---|---|
+| Construction | Six exécutables reconstruits avec MSVC x86, dépendances locales et en-tête de compatibilité. WSL a renvoyé `Wsl/E_ACCESSDENIED`. La compilation GCC et les sanitizers des §2 et §8 restent des résultats historiques. |
+| Vecteurs et déterminisme | `argon2bench all 1`, `check_argon2id.py`, `check_rtgen.py`, `check_telemetry.py` et `runtime-tests .` réussis. Génération SHA-256, Argon2id 4 Mio et profil personnalisé identiques à 1/2/4 threads. Pour le profil 256 Mio, vecteurs corrects et 1/2/4 travailleurs observés sur le petit jeu de référence. |
+| Tri et lecture | Tri déterministe et format binaire validés. Pour le corpus SHA-256 sur deux tables, mêmes lignes et mêmes comptes d’opérations avec 1/2/4 travailleurs. Lecture de 2 millions de lignes synthétiques, reprise à 16 384 lignes. |
+| Livraison sur Debian | Les quatre ELF suivis dans `src/` ont le mode Git `100644`. Une extraction ordinaire les livre sans droit d’exécution. Reconstruire au commit retenu et relever architecture et dépendances liées sur Debian. Les vérifications Slurm/NFS et VictoriaMetrics restent à effectuer sur le cluster. |
+
+### Constats et critères de fermeture
+
+| Priorité | Preuve et conséquence pour MIRAGE | Critère de fermeture |
+|---|---|---|
+| **Haute · plage de génération** | **Reproduit sans déplacer de fichier.** Le suffixe libre `pilot.start3` à la plage par défaut et `pilot` avec `--start-chain 3` désignent le même fichier. Le manifeste v2 omet ce champ. Sur trois chaînes SHA-256, la reprise a déclaré `start_chain=3`, `exit_code=0`, `hashes=0`. Départs conservés `[8,5,2]`, référence de la plage 3 `[9,6,3]`. Une campagne répartie peut comptabiliser deux fois la même plage. `src/RainbowTableGenerate.cpp:365`, `:484`, `src/FileIntegrity.cpp:133`. | Enregistrer et vérifier la plage indépendamment du suffixe. Les deux appels doivent produire des tables distinctes ou un refus explicite. Définir comment vérifier une ancienne table dépourvue de cette information. |
+| **Haute · alphabet utilisé par rtgen** | **Reproduit.** Argon2id 4 Mio, 32 chaînes de longueur 24. Inversion de l’alphabet numérique après le premier snapshot de télémétrie. Le manifeste contient l’empreinte du nouvel alphabet. La reprise accepte la table avec zéro hash. Empreinte SHA-256 de la table acceptée `aa7db377bbb76a2df87a95713f3f522da853296db610e956f66a215666635ffc`, contre `e138470ded00a034d839d5f46d29bcc4387ae0fa6b2301e51482b954fc9c14e1` pour une génération neuve sous le nouvel alphabet. `src/RainbowTableGenerate.cpp:322`, `:762`, `src/FileIntegrity.cpp:117`. | Lier le manifeste aux octets effectivement chargés avant le premier enregistrement. Un changement pendant le calcul doit être détecté ou laisser un manifeste identifiant l’alphabet initial. Tester également une reprise partielle. |
+| **Haute si la survie à une coupure est exigée · M2** | **Lecture du chemin Linux.** La table est fermée puis scellée sans synchronisation de son descripteur (`src/RainbowTableGenerate.cpp:704`, `:762`). Le tri ferme ses blocs avant publication de leur somme et renomme le résultat sans synchroniser ses données (`src/RainbowTableSort.cpp:203`, `:246`). Pour un nom relatif simple, le chemin du parent est vide. Les erreurs d’ouverture et de synchronisation du répertoire sont ignorées (`src/FileIntegrity.cpp:68`). Le corpus ignore aussi l’échec du `fsync` du CSV avant publication du checkpoint (`src/Corpus.cpp:59`). | Synchroniser les données avant le manifeste, traiter le parent vide comme `.` et propager les erreurs. Vérifier qu’un échec empêche de déclarer la publication réussie. Qualifier la coupure sur un stockage d’essai représentatif si cette garantie est requise. [fsync(2)](https://man7.org/linux/man-pages/man2/fsync.2.html) |
+| **Moyenne · premier checkpoint** | **États de disque reconstitués.** Un répertoire `.rtsort-state` créé mais sans `source` donne `invalid manifest` à la reprise. Un CSV créé mais encore vide, sans `.state`, est refusé avec et sans `--resume`. Ces états correspondent à l’ordre des opérations des constructeurs (`src/RainbowTableSort.cpp:53`, `src/Corpus.cpp:96`). | Interrompre entre la création et la première publication. La reprise doit aboutir au témoin ou permettre une récupération explicite qui préserve les données préexistantes. |
+| **Moyenne · arrêt du dernier lot de rcrack** | **Reproduit sur Windows.** Même corpus de 64 lignes et même signal `CTRL_BREAK`. Taille de lot 64, code 149. Taille 65, code 1 avec `interrupted by signal`. Les deux CSV repris sont identiques au témoin. Seul l’appel du lot plein traduit l’exception en `128+signal` (`src/Corpus.cpp:178`, `:184`, `src/RainbowCrack.cpp:264`). | Sur Debian, interrompre pendant le traitement d’un lot plein puis du dernier lot incomplet. Exiger 143 pour SIGTERM dans les deux cas et comparer les CSV après reprise. |
+| **Moyenne · couverture S4** | **Reproduit.** Sur une table SHA-256 scellée avec ses deux bitmaps, la perte du seul `.coverage.bin` donne `table or sidecar checksum mismatch`, code 1. La vérification complète du manifeste précède la branche de reconstruction (`src/RainbowTableGenerate.cpp:418`). Le rejet protège l’intégrité mais laisse la couverture indisponible. | Documenter le refus et la restauration attendue, ou reconstruire après vérification des entrées puis comparer le bitmap reconstruit à l’empreinte attendue. |
+
+Avant le feu vert, fermer les deux cas de fausse acceptation, qualifier la reprise et expliciter le contrat de durabilité retenu. Sur le montage réel, lancer un écrivain sur le nœud A, vérifier le refus d’un second écrivain sur B, interrompre A puis reprendre depuis B. Comparer table, bitmaps et CSV au témoin ininterrompu. Consigner commit, nœuds, options de montage, codes de sortie et empreintes.
+
+### Commandes de construction, de test et de suivi
+
+**Compilation et suites.** Depuis le dépôt contenant `a096cb0`, sous Bash sur Debian. Les commandes construisent dans une extraction temporaire et conservent les journaux. Pour essayer les fixtures sur NFS, définir `MIRAGE_TEST_ROOT` sur un répertoire de test partagé avant l’exécution. `findmnt` indique le stockage effectivement exercé.
+
+```bash
+set -euo pipefail
+repo=$(git rev-parse --show-toplevel)
+rev=$(git -C "$repo" rev-parse 'a096cb0^{commit}')
+audit_dir=$(mktemp -d "${MIRAGE_TEST_ROOT:-/tmp}/mirage-audit.XXXXXXXX")
+printf 'Révision %s\nJournaux %s\n' "$rev" "$audit_dir"
+git -C "$repo" archive "$rev" src tests | tar -xf - -C "$audit_dir"
+export TMPDIR="$audit_dir/fixtures"
+mkdir "$TMPDIR"
+findmnt -T "$TMPDIR" -o TARGET,SOURCE,FSTYPE,OPTIONS
+cd "$audit_dir"
+make -C src clean
+make -C src -j4 CXXFLAGS='-std=c++17 -O3 -pthread -Wall -Wextra -Wformat=2' all runtime-tests 2>&1 | tee build.log
+file src/{rtgen,rtsort,rcrack,rtdump}
+ldd src/rtgen
+dpkg-query -W libssl-dev libargon2-dev
+make -C src check-rtgen check-argon2id check-runtime 2>&1 | tee tests.log
+```
+
+**Contrôle de la plage de génération.** Ce petit cas de trois chaînes reproduit la fausse acceptation sur la version auditée. Il conserve les deux tables pour comparaison. Le résultat attendu après correction est un refus explicite de la collision ou une plage 3 identique à sa référence.
+
+```bash
+case_dir=$(mktemp -d "$TMPDIR/plage.XXXXXXXX")
+mkdir "$case_dir/reference"
+cp src/charset.txt "$case_dir/"
+cp src/charset.txt "$case_dir/reference/"
+(
+    cd "$case_dir"
+    gen="$audit_dir/src/rtgen"
+    opts=(sha256 numeric 1 1 0 2 3)
+    "$gen" "${opts[@]}" pilot.start3
+    "$gen" "${opts[@]}" pilot --start-chain 3 --resume --metrics-json reprise.json
+    (cd reference && "$gen" "${opts[@]}" pilot --start-chain 3)
+    sha256sum ./*.rt reference/*.rt
+    cmp ./*.rt reference/*.rt
+)
+```
+
+Sur `a096cb0`, `cmp` termine avec le code 1. Lancer ce contrôle dans un terminal séparé si `set -e` est actif et que l’on souhaite poursuivre les autres vérifications.
+
+**Sanitizers.** Depuis le même environnement Bash, construire chaque variante dans son propre répertoire. Ces deux scripts exercent les profils Argon2id et la télémétrie sans imposer de limite d’espace d’adressage incompatible avec ASAN. Ils complètent les autres suites. Les commandes Linux de cette section restent à exécuter sur le nœud.
+
+```bash
+for san in address,undefined thread; do
+    inst=$(mktemp -d "$audit_dir/san-${san//,/-}.XXXXXXXX")
+    git -C "$repo" archive "$rev" src tests | tar -xf - -C "$inst"
+    make -C "$inst/src" clean
+    make -C "$inst/src" -j4 CXXFLAGS="-std=c++17 -O1 -g -pthread -fno-omit-frame-pointer -fsanitize=$san" all 2>&1 | tee "$inst/build.log"
+    export ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 TSAN_OPTIONS=halt_on_error=1
+    python3 "$inst/tests/check_telemetry.py" "$inst/src" 2>&1 | tee "$inst/telemetry.log"
+    python3 "$inst/tests/check_argon2id.py" "$inst/src" 2>&1 | tee "$inst/argon2id.log"
+done
+```
+
+**Suivi en direct d’un job existant.** Renseigner `JOB_ID`, le chemin `JOB_LOG` et le chemin `METRICS_FILE` passé à `rtgen --metrics-file`. Ouvrir `tail` et `watch` dans deux terminaux. L’option `--metrics-interval 5` publie toutes les cinq secondes, `--metrics-per-thread` ajoute les compteurs individuels. `--metrics-json` fournit le bilan final.
+
+```bash
+squeue -j "$JOB_ID"
+tail -F -- "$JOB_LOG"
+watch -n 2 -x grep -E '^mirage_(chains_written_total|chains_resumed|chains_target|run_active|run_success)\{' "$METRICS_FILE"
+sacct -j "$JOB_ID" --format=JobID,State,ExitCode,Elapsed,AllocCPUS,MaxRSS
+```
+
+Après la dernière collecte VictoriaMetrics, utiliser les labels réels du job. `START_EPOCH` est en secondes Unix et doit précéder le début de la génération. Le contrôle se lance depuis la racine du dépôt ou de l’extraction.
+
+```bash
+python3 tests/check_victoriametrics.py --url "$VM_URL" --campaign "$CAMPAIGN_ID" \
+  --job "$JOB_ID" --algorithm "$ALGORITHM" --workers "$WORKERS" --start "$START_EPOCH"
+```
