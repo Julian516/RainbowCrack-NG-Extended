@@ -55,7 +55,9 @@ class Results {
         // Publish data before checksum: the results bytes must reach stable
         // storage first, otherwise a power loss could leave a state file that
         // points past durable data.
+#ifndef _WIN32
         fsync(fileno(file.get()));
+#endif
         auto data = std::string("rt-corpus-v1\n") + key + "\n" +
             std::to_string(pos.offset) + " " + std::to_string(pos.rows) + " " +
             std::to_string(pos.found) + " " + std::to_string(pos.bytes) + "\n" + digest.hex() + "\n";

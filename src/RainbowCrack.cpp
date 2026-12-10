@@ -216,7 +216,7 @@ static void PrintStatistics(CCrackEngine& ce, CHashSet& hs, mirage::RunMetrics& 
 	report.workCount = report.counters["lookup_hashes_total"];
 	printf("statistics\n");
 	printf("-------------------------------------------------------\n");
-	printf("plaintext found:          %d of %d (%.2f%%)\n", hs.GetStatHashFound(),
+	printf("plaintext found:          %" PRIu64 " of %" PRIu64 " (%.2f%%)\n", hs.GetStatHashFound(),
 															hs.GetStatHashTotal(),
 															100.0f * hs.GetStatHashFound() / hs.GetStatHashTotal());
 	printf("total disk access time:   %.2f s\n", ce.GetStatTotalDiskAccessTime());

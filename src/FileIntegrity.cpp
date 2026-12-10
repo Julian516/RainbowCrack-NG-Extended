@@ -149,25 +149,25 @@ std::string tableSeal(const fs::path& table) {
            digestOrDash(table.string() + ".hashed-coverage.bin") + '\n';
 }
 // v1 seals predate the charset pin and must keep verifying.
-static bool matchesSeal(const std::string& recorded, const fs::path& table) {
-    return recorded == tableSeal(table) || recorded == tableSealV1(table);
-}
 void verifySeal(const fs::path& table) { verifySeal(table, false); }
 void verifySeal(const fs::path& table, bool finishTransition) {
     auto path = table.string() + ".integrity";
     if (!fs::exists(path)) return;
     auto recorded = smallText(path);
-    if (matchesSeal(recorded, table)) return;
+    // Compute only the seal for the recorded version: hashing the whole table
+    // once per candidate was wasteful for large v1 tables.
+    const bool v2 = recorded.rfind("rt-seal-v2\n", 0) == 0;
+    const auto actual = v2 ? tableSeal(table) : tableSealV1(table);
+    if (recorded == actual) return;
     const auto at = recorded.find("or\n");
-    if (at != std::string::npos && (matchesSeal(recorded.substr(0,at), table) ||
-                                    matchesSeal(recorded.substr(at+3), table))) {
+    if (at != std::string::npos && (recorded.substr(0,at) == actual ||
+                                    recorded.substr(at+3) == actual)) {
         if (finishTransition) atomicText(path, tableSeal(table));
         return;
     }
     // Distinguish the common operational failure: the charset changed between
     // generation and use, which invalidates every chain in the table.
-    auto actual = tableSeal(table);
-    if (recorded.rfind("rt-seal-v2\n", 0) == 0 && actual.rfind("rt-seal-v2\n", 0) == 0) {
+    if (v2) {
         auto strip = [](std::string s) {
             const auto start = s.find("charset=");
             const auto end = s.find('\n', start);
