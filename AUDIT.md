@@ -8,9 +8,15 @@
 | Périmètre | Arbre de travail de `feature/argon2id-bench` (état capturé avant audit) |
 | Plateforme audité | WSL2 / Ubuntu (GCC 15.2, OpenSSL 3, libargon2) — **prévalidation** |
 | Plateforme cible | Debian 13, Linux x86-64 |
-| Références de versionnage | baseline `948048f` (tag `audit-20261210-baseline`) · correctifs `adfb14c` (tag `audit-20261210-hardened`) · seconde passe `989513d` (tag `audit-20261210-second-pass`) sur la branche `audit/prod-hardening-20261210` |
+| Références de versionnage | baseline `948048f` (tag `audit-20261210-baseline`) · correctifs `adfb14c` (tag `audit-20261210-hardened`) · seconde passe `989513d` (tag `audit-20261210-second-pass`) · quatrième passe `8068409` (tag `audit-20261210-fourth-pass`) sur la branche `audit/prod-hardening-20261210` |
 
-## Verdict actuel — troisième passe du 10 décembre 2026
+## Verdict actuel — quatrième passe du 10 décembre 2026
+
+**Les deux fausses acceptations sont fermées sur `8068409`.** La plage et l'empreinte de l'alphabet chargé sont persistées (`rcng-params-v1`) avant la première écriture et vérifiées à chaque reprise ; le seal v3 enregistre l'alphabet capturé au démarrage ; le chemin « table complète » valide les départs des enregistrements contre la plage demandée. Les tests automatiques de [§11](#quatrieme-passe) échouent sur `62ee510` et passent sur ce commit, en complet comme en partiel.
+
+**Il reste, avant de confier plusieurs jours de calcul aux sept nœuds :** la reprise entre deux nœuds Debian sur le NFS réel (écrivain A refusé sur B, interruption, reprise depuis B, table/bitmaps/CSV identiques au témoin ininterrompu) et la qualification de la garantie attendue après coupure de courant (M2, §10). Les écarts sur le premier checkpoint, le dernier lot incomplet de `rcrack` et la restauration du bitmap restent suivis en §10.
+
+## Verdict historique de la troisième passe
 
 **Feu rouge pour les campagnes de production MIRAGE sur `a096cb0`.** Deux essais sur des tables synthétiques montrent que `rtgen --resume` peut accepter une table qui ne correspond ni à l’alphabet revendiqué dans son manifeste, dans un cas, ni à la plage demandée, dans l’autre. Les suites nominales réussissent. La durabilité locale annoncée en M2 reste incomplète et la recette Debian/Slurm/NFS reste à faire. Les observations, critères de fermeture et commandes figurent en [§10](#troisieme-passe).
 
@@ -304,3 +310,28 @@ Après la dernière collecte VictoriaMetrics, utiliser les labels réels du job.
 python3 tests/check_victoriametrics.py --url "$VM_URL" --campaign "$CAMPAIGN_ID" \
   --job "$JOB_ID" --algorithm "$ALGORITHM" --workers "$WORKERS" --start "$START_EPOCH"
 ```
+<a id="quatrieme-passe"></a>
+
+## 11. Quatrième passe — fermeture des deux fausses acceptations (10 décembre 2026)
+
+Commit `8068409`, tag `audit-20261210-fourth-pass`. Les deux cas bloquants de la §10 sont corrigés ; chaque cas a un test automatique qui échoue sur `62ee510` et passe après correction, sur une table complète comme sur une reprise partielle.
+
+### Correctifs
+| Cas | Mécanisme |
+|---|---|
+| Mauvaise plage | `rcng-params-v1` (`<table>.params`) enregistre la plage et l'empreinte de l'alphabet chargé **avant la première écriture** ; toute reprise dont la plage demandée diffère est refusée explicitement. Sur le chemin « table complète et scellée », `mirage::verifyStarts` valide en plus chaque départ d'enregistrement contre l'image déterministe de la plage (vérité terrain, indépendante du suffixe). `mirage::deterministicStart` et le seed sont centralisés dans `FileIntegrity` |
+| Mauvais alphabet | L'empreinte est celle des **octets du charset chargés au démarrage** (`CChainWalkContext::GetPlainCharsetFingerprint`), plus une relecture de `charset.txt` au scellement. Le seal **v3** enregistre `start=` et `charset=` ; `verifySeal` compare l'alphabet enregistré à celui chargé par le lecteur. Une inversion de l'alphabet pendant un job est donc refusée à la reprise, complète ou partielle, de façon déterministe |
+
+Compatibilité : les seals v1 et v2 continuent d'être vérifiés ; une table historique (sans `.params`) reprise avec succès voit son identité persistée pour les reprises suivantes.
+
+### Tests automatiques (`tests/RuntimeTests.cpp`, `generationIdentity`)
+- **Plage** : `pilot.start3` (plage 0, départs `[8,5,2]`) repris en plage 3 → refus explicite ; référence plage 3 = départs `[9,6,3]` ; préfixe partiel (2 enregistrements, seal retiré, `.params` conservé) → refus.
+- **Alphabet** : génération Argon2id 48×24 lancée, inversion de `charset.txt` pendant le calcul (sentinelle `--metrics-file`), reprise → refus ; variante partielle → refus.
+
+Sur `62ee510`, la suite échoue avec `FAIL: unexpected exit 0 for rtgen sha256 numeric 1 1 0 2 3 pilot --start-chain 3 --resume` ; sur `8068409` elle passe (« OK generation identity: range collision and alphabet change refused, complete and partial »).
+
+### Re-vérifications (toutes sur `8068409`)
+4 suites ✅ · UBSAN (suite complète) ✅ · TSAN et ASAN (charges 8 threads, 2 algorithmes) ✅ · matrice de déterminisme 1→64 threads ✅ · SIGKILL/`--resume` (rtgen 2048/4000, rtsort 2 blocs checkpointés, rcrack CSV) ✅ · matrice adversariale 10/10 ✅.
+
+### Reste avant les campagnes
+Reprise entre deux nœuds Debian sur le NFS réel (cf. §10) et qualification de la garantie après coupure de courant (M2). Premier checkpoint, dernier lot incomplet de `rcrack` et restauration du bitmap : toujours suivis en §10.
