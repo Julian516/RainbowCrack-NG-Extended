@@ -13,6 +13,8 @@
 #include "Workers.h"
 #include "Corpus.h"
 #include "TableValidation.h"
+#include "Telemetry.h"
+#include <charconv>
 #include <cinttypes>
 #include <csignal>
 
@@ -31,6 +33,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <openssl/md4.h>
 #ifdef _WIN32
 	#pragma comment(lib, "libeay32.lib")
@@ -200,7 +203,7 @@ bool LMPasswordCorrectCase(string sLMPassword, unsigned char* pNTLMHash, string&
 	return fRet;
 }
 
-static void PrintStatistics(CCrackEngine& ce, CHashSet& hs, mirage::RunMetrics& report)
+static void PrintStatistics(CCrackEngine& ce, CHashSet& hs, mirage::RunMetrics& report, mirage::Telemetry* telemetry)
 {
 	auto& peak = report.measurements["peak_lookup_workers_used"];
 	peak = std::max(peak, static_cast<double>(ce.peakLookupWorkers()));
@@ -214,6 +217,15 @@ static void PrintStatistics(CCrackEngine& ce, CHashSet& hs, mirage::RunMetrics& 
 	report.workUnit = "lookup_hashes";
 	report.counters["lookup_hashes_total"] += ce.GetStatTotalChainWalkStep() + ce.alarmHashes();
 	report.workCount = report.counters["lookup_hashes_total"];
+	if (telemetry) {
+		telemetry->setCounter("lookup_hashes_total", report.counters["lookup_hashes_total"]);
+		telemetry->setCounter("targets_total", report.counters["targets_total"]);
+		telemetry->setCounter("targets_found_total", report.counters["targets_found"]);
+		telemetry->setCounter("false_alarms_total", report.counters["false_alarms"]);
+		telemetry->setCounter("candidate_walk_hashes_total", report.counters["candidate_walk_hashes"]);
+		telemetry->setCounter("alarm_verification_hashes_total", report.counters["alarm_verification_hashes"]);
+		telemetry->setCounter("table_validation_hashes_total", report.counters["table_validation_hashes"]);
+	}
 	printf("statistics\n");
 	printf("-------------------------------------------------------\n");
 	printf("plaintext found:          %" PRIu64 " of %" PRIu64 " (%.2f%%)\n", hs.GetStatHashFound(),
@@ -229,7 +241,8 @@ static void PrintStatistics(CCrackEngine& ce, CHashSet& hs, mirage::RunMetrics& 
 
 // Each batch has its own engine. Reference rows are checked in their original order.
 static int evaluateCorpus(const vector<string>& tables, const string& path,
-                          std::optional<mirage::Argon2idProfile> profile, mirage::RunMetrics& run)
+                          std::optional<mirage::Argon2idProfile> profile, mirage::RunMetrics& run,
+                          mirage::Telemetry* telemetry)
 {
 	using Clock = std::chrono::steady_clock;
 	return mirage::readCorpus(path, tables, run, [&](const vector<string>& plains) {
@@ -252,6 +265,7 @@ static int evaluateCorpus(const vector<string>& tables, const string& path,
 			}
 		});
 		run.counters["reference_hashes"] += plains.size();
+		if (telemetry) telemetry->setCounter("reference_hashes_total", run.counters["reference_hashes"]);
 		run.counters["reference_threads_used"] = std::max<std::uint64_t>(used,run.counters["reference_threads_used"]);
 		CHashSet targets;
 		for (const auto& hash : hashes) targets.AddHash(hash);
@@ -259,7 +273,7 @@ static int evaluateCorpus(const vector<string>& tables, const string& path,
 		const auto lookup = Clock::now();
 		run.measurements["preparation_seconds"] += std::chrono::duration<double>(lookup-start).count();
 		const bool ok = engine.Run(tables,targets);
-		PrintStatistics(engine,targets,run);
+		PrintStatistics(engine,targets,run,telemetry);
 		if (!ok) throw std::runtime_error("reference table lookup failed");
 		if (CCrackEngine::StopSignal() != 0)
 			throw std::runtime_error("interrupted by signal");
@@ -286,7 +300,7 @@ void Usage()
 	printf("       rcrack rainbow_table_pathname -f pwdump_file\n");
 	printf("       rcrack reference_table_pathname --test-plains plaintext_file\n");
 	printf("       rcrack --check-corpus plaintext_file\n");
-	printf("options: --metrics-json PATH --memory-limit MiB\n");
+	printf("options: --metrics-json PATH --metrics-file PATH --metrics-interval N --memory-limit MiB\n");
 	printf("--test-plains: --threads N for reference hashing and table lookup (default 1), --argon2-{m,t,p} for profile checks\n");
 	printf("-h, -l, -f and --check-corpus use one thread.\n");
 	printf("rainbow_table_pathname: pathname of the rainbow table(s), wildchar(*, ?) supported\n");
@@ -303,13 +317,46 @@ static int lookup(int argc, char* argv[], mirage::RunMetrics& report)
 {
 	CCrackEngine::ClearStop();
 	installStopHandlers();
+	mirage::MetricsOptions metrics;
+	metrics.chains = false;
+	std::vector<char*> args{argv[0]};
+	for (int i = 1; i < argc; ++i) {
+		const std::string_view option = argv[i];
+		if (option == "--metrics-file") {
+			if (++i == argc || !*argv[i] || std::string_view(argv[i]).substr(0,2) == "--")
+				throw std::invalid_argument("--metrics-file needs a path");
+			metrics.file = argv[i];
+		} else if (option == "--metrics-interval") {
+			if (++i == argc) throw std::invalid_argument("--metrics-interval needs seconds");
+			const char* end = argv[i] + std::strlen(argv[i]);
+			auto parsed = std::from_chars(argv[i], end, metrics.interval);
+			if (parsed.ec != std::errc{} || parsed.ptr != end || metrics.interval < 1)
+				throw std::invalid_argument("--metrics-interval needs a positive integer in seconds");
+		} else {
+			args.push_back(argv[i]);
+		}
+	}
+	argc = int(args.size());
+	argv = args.data();
 	if (argc == 3 && string(argv[1]) == "--check-corpus") {
 		if (report.threads != 1)
 			throw std::invalid_argument("--check-corpus uses a single reader");
 		if (report.argonMemory || report.argonPasses || report.argonLanes)
 			throw std::invalid_argument("--check-corpus does not take Argon2id parameters");
 		report.parameters["input_mode"] = "check-corpus";
-		return mirage::readCorpus(argv[2],{},report);
+		std::unique_ptr<mirage::Telemetry> telemetry;
+		if (!metrics.file.empty()) {
+			telemetry = std::make_unique<mirage::Telemetry>(metrics, "corpus", report.threads, 0, 0, 0);
+			telemetry->setCounter("rows_processed_total", 0);
+			telemetry->setCounter("rows_committed_total", 0);
+		}
+		const int code = mirage::readCorpus(argv[2],{},report);
+		if (telemetry) {
+			telemetry->setCounter("rows_processed_total", report.counters["rows_processed"]);
+			telemetry->setCounter("rows_committed_total", report.counters["rows_committed_total"]);
+			if (code == 0) telemetry->success();
+		}
+		return code;
 	}
 #ifdef _WIN32
 	if (argc != 4)
@@ -378,7 +425,25 @@ static int lookup(int argc, char* argv[], mirage::RunMetrics& report)
 	}
 	if (corpusMode) {
 		if (corpusProfile) mirage::describeProfile(report,*corpusProfile);
-		return evaluateCorpus(vPathName,sInput,corpusProfile,report);
+	}
+	std::unique_ptr<mirage::Telemetry> telemetry;
+	if (!metrics.file.empty()) {
+		const auto algo = report.parameters["algorithm"].empty()
+			? std::string("unknown") : report.parameters["algorithm"];
+		telemetry = std::make_unique<mirage::Telemetry>(metrics, algo, report.threads, 0, 0, 0);
+		telemetry->setCounter("lookup_hashes_total", 0);
+		telemetry->setCounter("targets_total", 0);
+		telemetry->setCounter("targets_found_total", 0);
+		telemetry->setCounter("false_alarms_total", 0);
+		telemetry->setCounter("candidate_walk_hashes_total", 0);
+		telemetry->setCounter("alarm_verification_hashes_total", 0);
+		telemetry->setCounter("table_validation_hashes_total", 0);
+		telemetry->setCounter("reference_hashes_total", 0);
+	}
+	if (corpusMode) {
+		const int code = evaluateCorpus(vPathName,sInput,corpusProfile,report,telemetry.get());
+		if (telemetry && code == 0) telemetry->success();
+		return code;
 	}
 	// fCrackerType, vHash, vUserName, vLMHash
 	bool fCrackerType;			// true: hash cracker, false: lm cracker
@@ -460,7 +525,7 @@ static int lookup(int argc, char* argv[], mirage::RunMetrics& report)
 		return 128 + sig;
 
 	// Statistics
-	PrintStatistics(ce, hs, report);
+	PrintStatistics(ce, hs, report, telemetry.get());
 	if (!searched) return 1;
 
 	// Result
@@ -529,6 +594,7 @@ static int lookup(int argc, char* argv[], mirage::RunMetrics& report)
 		}
 	}
 
+	if (telemetry) telemetry->success();
 	return 0;
 }
 

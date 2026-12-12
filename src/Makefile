@@ -18,10 +18,10 @@ rtgen: RainbowTableGenerate.o Telemetry.o $(ENGINE) $(RUNTIME)
 rtdump: RainbowTableDump.o $(ENGINE)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
-rtsort: RainbowTableSort.o $(ENGINE) $(RUNTIME)
+rtsort: RainbowTableSort.o Telemetry.o $(ENGINE) $(RUNTIME)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
-rcrack: RainbowCrack.o Corpus.o $(ENGINE) $(RUNTIME) $(SEARCH)
+rcrack: RainbowCrack.o Corpus.o Telemetry.o $(ENGINE) $(RUNTIME) $(SEARCH)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 argon2bench: Argon2idBench.cpp Argon2idProfile.h
@@ -43,7 +43,7 @@ runtime-tests: RuntimeTests.o FileIntegrity.o Public.o
 check-runtime: all runtime-tests
 	./runtime-tests .
 
-check-telemetry: rtgen
+check-telemetry: rtgen rtsort rcrack
 	python3 ../tests/check_telemetry.py
 
 check-rtgen: rtgen argon2bench check-telemetry

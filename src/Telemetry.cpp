@@ -138,47 +138,60 @@ Telemetry::~Telemetry() {
 void Telemetry::publish(bool active) noexcept {
     try {
         const auto committed = written.read();
-        enum { Completed, Started, Reductions, Hashes, Duration, Fields };
-        using Row = std::array<std::uint64_t, Fields>;
-        std::vector<Row> rows(threads);
-        Row totals{};
-        for (int i = 0; i < threads; ++i) {
-            auto& w = workers[i];
-            // Read downstream events first so an in-flight chain can never appear completed before it starts.
-            rows[i] = {w.completed.read(), w.started.read(), w.reductions.read(), w.hashes.read(), w.hashNanoseconds.read()};
-            for (int k = 0; k < Fields; ++k) totals[k] += rows[i][k];
-        }
         std::ostringstream out;
         out.exceptions(std::ios::failbit | std::ios::badbit);
         out.imbue(std::locale::classic());
         out << std::setprecision(17);
-        const char* names[] = {"chains_completed_total", "chains_started_total", "reductions_total",
-                               "hashes_total", "hash_duration_seconds_total"};
         auto sample = [&](const char* name, auto value, int tid = -1) {
             out << "mirage_" << name << '{' << labels;
             if (tid >= 0) out << ",thread=\"" << tid << '"';
             out << "} " << value << '\n';
         };
-        for (int k = 0; k < Fields; ++k) {
-            out << "# TYPE mirage_" << names[k] << " counter\n";
-            auto emit = [&](const Row& row, int tid) {
-                if (k == Duration) sample(names[k], row[k] / 1e9, tid);
-                else sample(names[k], row[k], tid);
-            };
-            emit(totals, -1);
-            if (options.perThread)
-                for (int i = 0; i < threads; ++i) emit(rows[i], i);
-        }
         auto metric = [&](const char* name, auto value, const char* kind = "gauge") {
             out << "# TYPE mirage_" << name << ' ' << kind << '\n';
             sample(name, value);
         };
-        metric("chains_written_total", committed, "counter");
-        metric("chains_resumed", resumed);
-        metric("chains_target", target);
-        metric("chain_length", length);
+        if (options.chains) {
+            enum { Completed, Started, Reductions, Hashes, Duration, Fields };
+            using Row = std::array<std::uint64_t, Fields>;
+            std::vector<Row> rows(threads);
+            Row totals{};
+            for (int i = 0; i < threads; ++i) {
+                auto& w = workers[i];
+                // Read downstream events first so an in-flight chain can never appear completed before it starts.
+                rows[i] = {w.completed.read(), w.started.read(), w.reductions.read(), w.hashes.read(), w.hashNanoseconds.read()};
+                for (int k = 0; k < Fields; ++k) totals[k] += rows[i][k];
+            }
+            const char* names[] = {"chains_completed_total", "chains_started_total", "reductions_total",
+                                   "hashes_total", "hash_duration_seconds_total"};
+            for (int k = 0; k < Fields; ++k) {
+                out << "# TYPE mirage_" << names[k] << " counter\n";
+                auto emit = [&](const Row& row, int tid) {
+                    if (k == Duration) sample(names[k], row[k] / 1e9, tid);
+                    else sample(names[k], row[k], tid);
+                };
+                emit(totals, -1);
+                if (options.perThread)
+                    for (int i = 0; i < threads; ++i) emit(rows[i], i);
+            }
+            metric("chains_written_total", committed, "counter");
+            metric("chains_resumed", resumed);
+            metric("chains_target", target);
+            metric("chain_length", length);
+        }
         metric("threads", threads);
         if (allocatedCpus > 0) metric("slurm_cpus_per_task", allocatedCpus);
+        {
+            std::lock_guard<std::mutex> lock(toolMutex);
+            for (const auto& pair : toolCounters) {
+                out << "# TYPE mirage_" << pair.first << " counter\n";
+                sample(pair.first.c_str(), pair.second.load(std::memory_order_relaxed));
+            }
+            for (const auto& pair : toolGauges) {
+                out << "# TYPE mirage_" << pair.first << " gauge\n";
+                sample(pair.first.c_str(), pair.second.load(std::memory_order_relaxed));
+            }
+        }
         metric("elapsed_seconds", std::chrono::duration<double>(Clock::now() - start).count());
         metric("snapshot_timestamp_seconds", std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count());
         metric("run_active", int(active));

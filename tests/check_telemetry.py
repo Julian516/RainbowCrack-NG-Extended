@@ -172,9 +172,41 @@ def interrupt(d):
     print("Initial, periodic and interrupted snapshots during unfinished Argon2id chains OK")
 
 
+def tools(d):
+    rtsort = BIN / ("rtsort.exe" if os.name == "nt" else "rtsort")
+    rcrack = BIN / ("rcrack.exe" if os.name == "nt" else "rcrack")
+    cmd = command("sortable", 9, 500)
+    run(d, cmd)
+    table = next(d.glob("*sortable.rt"))
+    run(d, [str(rtsort), str(table), "--metrics-file", "sort.prom", "--metrics-interval", "1"], env=ENV)
+    s = read(d / "sort.prom")
+    for name in ("records_input", "records_remaining", "records_resumed", "records_processed_total",
+                 "records_published_total", "merge_runs_remaining", "threads_used"):
+        assert (name, None) in s, name
+    assert total(s, "records_input") == 500
+    assert total(s, "records_processed_total") == 500
+    assert total(s, "records_published_total") == 500
+    assert total(s, "records_remaining") == 0
+    assert total(s, "run_active") == 0 and total(s, "run_success") == 1
+    assert 'algorithm="sha256"' in (d / "sort.prom").read_text()
+    import hashlib
+    digest = hashlib.sha256(b"99999").hexdigest()
+    (d / "hash.txt").write_text(digest + "\n")
+    run(d, [str(rcrack), table.name, "-l", "hash.txt", "--metrics-file", "crack.prom", "--metrics-interval", "1"], env=ENV)
+    s = read(d / "crack.prom")
+    for name in ("lookup_hashes_total", "targets_total", "targets_found_total", "false_alarms_total"):
+        assert (name, None) in s, name
+    assert total(s, "targets_total") == 1
+    assert total(s, "targets_found_total") == 0
+    assert total(s, "lookup_hashes_total") > 0
+    assert total(s, "run_active") == 0 and total(s, "run_success") == 1
+    print("rtsort/rcrack Prometheus snapshots OK")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         shutil.copyfile(SRC / "charset.txt", directory / "charset.txt")
         regressions(directory)
+        tools(directory)
         interrupt(directory)

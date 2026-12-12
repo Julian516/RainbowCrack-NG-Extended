@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -28,6 +29,7 @@ struct MetricsOptions {
     std::string file;
     int interval = 5;
     bool perThread = false;
+    bool chains = true;  // publish the rtgen hash/chain counters
 };
 
 class Telemetry {
@@ -39,6 +41,16 @@ public:
     WorkerCounters* worker(int id) { return &workers[id]; }
     void wrote(unsigned count) { written.add(count); }
     void success() { succeeded.store(true, std::memory_order_relaxed); }
+    // Tool-defined metrics. Names must be static strings, valid Prometheus
+    // metric names, unique across counters and gauges.
+    void setCounter(const char* name, std::uint64_t value) noexcept {
+        std::lock_guard<std::mutex> lock(toolMutex);
+        toolCounters[name].store(value, std::memory_order_relaxed);
+    }
+    void setGauge(const char* name, std::uint64_t value) noexcept {
+        std::lock_guard<std::mutex> lock(toolMutex);
+        toolGauges[name].store(value, std::memory_order_relaxed);
+    }
 
 private:
     void publish(bool active) noexcept;
@@ -50,6 +62,8 @@ private:
     int allocatedCpus = 0;
     std::unique_ptr<WorkerCounters[]> workers;
     LocalCounter written;
+    std::map<std::string, std::atomic<std::uint64_t>> toolCounters, toolGauges;
+    std::mutex toolMutex;
     std::mutex mutex;
     std::condition_variable wake;
     bool stopping = false, exportFailed = false;

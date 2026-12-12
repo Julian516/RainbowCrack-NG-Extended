@@ -4,10 +4,13 @@
 */
 #include "Public.h"
 #include "RunMetrics.h"
+#include "Telemetry.h"
 #include "Workers.h"
 #include "TableValidation.h"
 #include <algorithm>
+#include <charconv>
 #include <csignal>
+#include <cstring>
 #include <optional>
 #include <filesystem>
 #include <fstream>
@@ -124,9 +127,27 @@ void merge(const fs::path& a, const fs::path& b, const fs::path& outPath) {
 }
 
 int sortTable(int argc, char** argv, mirage::RunMetrics& report) {
-    if (argc != 2 || std::string(argv[1]) == "--help") {
-        std::puts("usage: rtsort TABLE [--threads N] [--memory-limit MiB] [--metrics-json PATH]");
+    if (argc < 2 || std::string(argv[1]) == "--help") {
+        std::puts("usage: rtsort TABLE [--threads N] [--memory-limit MiB] [--metrics-json PATH] [--metrics-file PATH] [--metrics-interval N]");
         return argc == 2 ? 0 : 1;
+    }
+    mirage::MetricsOptions metrics;
+    metrics.chains = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view option = argv[i];
+        if (option == "--metrics-file") {
+            if (++i == argc || !*argv[i] || std::string_view(argv[i]).substr(0,2) == "--")
+                throw std::invalid_argument("--metrics-file needs a path");
+            metrics.file = argv[i];
+        } else if (option == "--metrics-interval") {
+            if (++i == argc) throw std::invalid_argument("--metrics-interval needs seconds");
+            const char* end = argv[i] + std::strlen(argv[i]);
+            auto parsed = std::from_chars(argv[i], end, metrics.interval);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || metrics.interval < 1)
+                throw std::invalid_argument("--metrics-interval needs a positive integer in seconds");
+        } else {
+            throw std::invalid_argument("unexpected argument: " + std::string(option));
+        }
     }
     fs::path table = argv[1];
     report.protect(table.string());
@@ -146,15 +167,33 @@ int sortTable(int argc, char** argv, mirage::RunMetrics& report) {
     report.parameters["resume"] = report.resume ? "true" : "false";
     report.parameters["table"] = table.filename().string();
     report.workUnit = "records";
-    report.counters["records_input"] = bytes / sizeof(RainbowChain);
+    const auto records = bytes / sizeof(RainbowChain);
+    report.counters["records_input"] = records;
     report.counters["records_published"] = 0;
     report.counters["threads_used"] = 0;
+    std::unique_ptr<mirage::Telemetry> telemetry;
+    if (!metrics.file.empty()) {
+        const auto name = table.filename().string();
+        const auto algorithm = name.substr(0, name.find('_'));
+        telemetry = std::make_unique<mirage::Telemetry>(metrics, algorithm, report.threads, 0, 0, 0);
+        telemetry->setGauge("records_input", records);
+        telemetry->setGauge("records_resumed", 0);
+        telemetry->setGauge("records_remaining", records);
+        telemetry->setGauge("merge_runs_remaining", 0);
+        telemetry->setGauge("threads_used", 0);
+        telemetry->setCounter("records_processed_total", 0);
+        telemetry->setCounter("records_published_total", 0);
+    }
     if (report.verify) {
         report.workUnit = "verified_records";
-        report.workCount = report.counters["records_verified"] = bytes/sizeof(RainbowChain);
+        report.workCount = report.counters["records_verified"] = records;
+        if (telemetry) telemetry->success();
         return 0;
     }
-    if (!bytes) return 0;
+    if (!bytes) {
+        if (telemetry) telemetry->success();
+        return 0;
+    }
     const auto budget = report.memoryLimit ? report.memoryLimit : std::max<std::uint64_t>(32ULL<<20,GetAvailPhysMemorySize());
     // Leave room for merge scratch, thread stacks, streams and the rest of the process.
     const std::uint64_t capacity = std::max<std::uint64_t>(1, std::min<std::uint64_t>(budget/4,128ULL<<20) / sizeof(RainbowChain));
@@ -166,7 +205,12 @@ int sortTable(int argc, char** argv, mirage::RunMetrics& report) {
         if (saved->published) {
             mirage::verifyRecords(table,true);
             saved->finish();
-            report.counters["records_already_published"] = bytes/sizeof(RainbowChain);
+            report.counters["records_already_published"] = records;
+            if (telemetry) {
+                telemetry->setGauge("records_remaining", 0);
+                telemetry->setCounter("records_published_total", records);
+                telemetry->success();
+            }
             return 0;
         }
     }
@@ -186,7 +230,12 @@ int sortTable(int argc, char** argv, mirage::RunMetrics& report) {
         remaining -= n;
         report.counters["records_resumed"] += n;
     }
+    if (telemetry) {
+        telemetry->setGauge("records_resumed", report.counters["records_resumed"]);
+        telemetry->setGauge("records_remaining", remaining);
+    }
     input.seekg(bytes-remaining*sizeof(RainbowChain));
+    std::uint64_t processed = 0;
     while (remaining) {
         if (stop) return 128+stop;
         const auto count = static_cast<size_t>(std::min<std::uint64_t>(remaining,capacity));
@@ -204,9 +253,16 @@ int sortTable(int argc, char** argv, mirage::RunMetrics& report) {
         out.close();
         if (saved) saved->commit(runs.size()-1);
         remaining -= count;
+        processed += count;
+        if (telemetry) {
+            telemetry->setGauge("records_remaining", remaining);
+            telemetry->setGauge("threads_used", report.counters["threads_used"]);
+            telemetry->setCounter("records_processed_total", processed);
+        }
     }
     input.close();
     report.counters["initial_runs"] = runs.size();
+    if (telemetry) telemetry->setGauge("merge_runs_remaining", runs.size());
     while (runs.size() > 1) {
         std::vector<fs::path> merged;
         for (size_t i = 0; i < runs.size(); i += 2) {
@@ -219,6 +275,7 @@ int sortTable(int argc, char** argv, mirage::RunMetrics& report) {
                 if (!saved || p.parent_path() == output.parent_path()) fs::remove(p);
         }
         runs.swap(merged);
+        if (telemetry) telemetry->setGauge("merge_runs_remaining", runs.size());
     }
     if (fs::file_size(runs.front()) != bytes || fs::file_size(table) != bytes)
         throw std::runtime_error("table size changed while sorting");
@@ -247,7 +304,13 @@ int sortTable(int argc, char** argv, mirage::RunMetrics& report) {
 #endif
     mirage::atomicText(table.string()+".integrity",after);
     if (saved) saved->finish();
-    report.workCount = report.counters["records_published"] = bytes/sizeof(RainbowChain);
+    report.workCount = report.counters["records_published"] = records;
+    if (telemetry) {
+        telemetry->setGauge("records_remaining", 0);
+        telemetry->setGauge("merge_runs_remaining", 0);
+        telemetry->setCounter("records_published_total", records);
+        telemetry->success();
+    }
     return 0;
 }
 }
