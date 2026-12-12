@@ -274,6 +274,11 @@ static int evaluateCorpus(const vector<string>& tables, const string& path,
 		run.measurements["preparation_seconds"] += std::chrono::duration<double>(lookup-start).count();
 		const bool ok = engine.Run(tables,targets);
 		PrintStatistics(engine,targets,run,telemetry);
+		if (telemetry) {
+			telemetry->setCounter("rows_processed_total", run.counters["rows_processed"]);
+			telemetry->setCounter("rows_committed_total", run.counters["rows_committed_total"]);
+			telemetry->setGauge("rows_resumed", run.counters["rows_resumed"]);
+		}
 		if (!ok) throw std::runtime_error("reference table lookup failed");
 		if (CCrackEngine::StopSignal() != 0)
 			throw std::runtime_error("interrupted by signal");
@@ -439,6 +444,9 @@ static int lookup(int argc, char* argv[], mirage::RunMetrics& report)
 		telemetry->setCounter("alarm_verification_hashes_total", 0);
 		telemetry->setCounter("table_validation_hashes_total", 0);
 		telemetry->setCounter("reference_hashes_total", 0);
+		telemetry->setCounter("rows_processed_total", 0);
+		telemetry->setCounter("rows_committed_total", 0);
+		telemetry->setGauge("rows_resumed", 0);
 	}
 	if (corpusMode) {
 		const int code = evaluateCorpus(vPathName,sInput,corpusProfile,report,telemetry.get());
